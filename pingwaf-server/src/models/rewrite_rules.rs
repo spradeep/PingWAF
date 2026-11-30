@@ -13,8 +13,11 @@ pub struct Model {
     pub site_id: Uuid,
     pub name: String,
     pub direction: String,
+    /// Match expression; `""` means "every request" (the column is NOT NULL
+    /// since migration 000113 — an empty condition used to be stored as NULL,
+    /// which the API then returned as `null` and the console could not parse).
     #[sea_orm(column_type = "Text")]
-    pub condition_expr: Option<String>,
+    pub condition_expr: String,
     #[sea_orm(column_type = "JsonBinary")]
     pub operations: Json,
     pub priority: i32,

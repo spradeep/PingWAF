@@ -56,3 +56,14 @@ describe('expression field sets', () => {
     ).toBe('')
   })
 })
+
+describe('parseExpression with a nullish stored value', () => {
+  // Regression: the control plane returned `condition_expr: null` for a rule
+  // with no condition, and the editor calls this during render.
+  it('returns null instead of throwing for null/undefined', () => {
+    expect(parseExpression(null)).toBeNull()
+    expect(parseExpression(undefined)).toBeNull()
+    expect(parseExpression('')).toBeNull()
+    expect(parseExpression('   ')).toBeNull()
+  })
+})

@@ -1701,7 +1701,7 @@ fn rewrite_rule_to_proto(row: &rewrite_rules::Model) -> RewriteRule {
     RewriteRule {
         id: row.id.to_string(),
         name: row.name.clone(),
-        match_expression: row.condition_expr.clone().unwrap_or_default(),
+        match_expression: row.condition_expr.clone(),
         direction: if row.direction == "response" { 1 } else { 0 },
         operations: parse_operations(&row.operations),
         enabled: row.enabled,

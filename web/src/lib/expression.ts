@@ -279,8 +279,18 @@ function parseCondition(part: string): ExpressionCondition | null {
  * Returns `null` when the expression is not expressible in the builder (free
  * text, parentheses, functions) — the caller then falls back to the raw editor.
  */
-export function parseExpression(expression: string): ParsedExpression | null {
-  const source = expression.trim()
+/**
+ * Reads a stored expression back into the builder form.
+ *
+ * `null`/`undefined` are accepted because the control plane used to return
+ * `null` for a rule whose condition was empty (the column was nullable), and
+ * the editor seeds its form during render — a `.trim()` on that null took the
+ * whole page down with "Cannot read properties of null (reading 'trim')".
+ */
+export function parseExpression(
+  expression: string | null | undefined,
+): ParsedExpression | null {
+  const source = (expression ?? '').trim()
   if (!source) return null
 
   const orParts = splitTopLevel(source, 'or')

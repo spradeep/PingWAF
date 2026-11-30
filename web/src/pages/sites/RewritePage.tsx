@@ -93,15 +93,21 @@ const emptyForm = (): FormState => ({
 })
 
 function formFromRule(rule: RewriteRule): FormState {
-  const parsed = parseExpression(rule.condition_expr)
+  // The list API used to return `null` for an empty condition (the column was
+  // nullable). The dialog seeds this form during render, so every field the
+  // form calls a string method on must be coerced here rather than trusted.
+  const conditionExpr = rule.condition_expr ?? ''
+  const parsed = parseExpression(conditionExpr)
   return {
-    name: rule.name,
+    name: rule.name ?? '',
     direction: rule.direction,
-    conditionMode: parsed ? 'builder' : rule.condition_expr ? 'expression' : 'builder',
+    conditionMode: parsed ? 'builder' : conditionExpr ? 'expression' : 'builder',
     combinator: parsed?.combinator ?? 'and',
     conditions: parsed?.conditions?.length ? parsed.conditions : [emptyCondition(rule.direction)],
-    expression: rule.condition_expr,
-    operations: rule.operations.length ? rule.operations : [{ type: 'set_header', name: '', value: '' }],
+    expression: conditionExpr,
+    operations: rule.operations?.length
+      ? rule.operations
+      : [{ type: 'set_header', name: '', value: '' }],
     priority: rule.priority,
     enabled: rule.enabled,
   }

@@ -240,7 +240,14 @@ async fn create(
         site_id: Set(id),
         name: Set(payload.name.trim().to_string()),
         direction: Set(payload.direction),
-        condition_expr: Set(non_empty(&payload.condition_expr)),
+        // Empty means "always"; store `''`, never NULL (the column is NOT
+        // NULL since migration 000113 and the console expects a string).
+        condition_expr: Set(payload
+            .condition_expr
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()),
         operations: Set(payload.operations),
         priority: Set(payload.priority),
         enabled: Set(payload.enabled),
@@ -311,7 +318,7 @@ async fn update(
         active.direction = Set(direction);
     }
     if let Some(expr) = payload.condition_expr {
-        active.condition_expr = Set(non_empty(&Some(expr)));
+        active.condition_expr = Set(expr.trim().to_string());
     }
     if let Some(ops) = payload.operations {
         if !ops.is_array() {

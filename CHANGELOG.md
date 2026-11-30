@@ -10,6 +10,19 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.10] — 2026-11-30
+
+### Fixed
+
+- **Editing a rewrite rule with no condition crashed the console.** The create
+  handler stored an empty condition as `NULL`, the list API returned
+  `"condition_expr": null`, and the editor seeded its form during render and
+  called `.trim()` on it — `Cannot read properties of null (reading 'trim')`
+  took the whole page down (issue #117). The column is now `NOT NULL` with `''`
+  for "always" (migration 000113 backfills existing rows), the API always
+  returns a string, and the console's expression parser accepts nullish input
+  as defence in depth.
+
 ### Security
 
 - **The tunnel session-token signing key was derived from the JWT secret before
