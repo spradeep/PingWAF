@@ -3161,7 +3161,10 @@ h1_upgrade = "preserve"
     #[test]
     fn test_server_header_conf() {
         let custom: ServerConf = toml::from_str(
-            r#"addr = "127.0.0.1:3001"\nserver_header = "MyGateway/1.0""#,
+            r#"
+addr = "127.0.0.1:3001"
+server_header = "MyGateway/1.0"
+"#,
         )
         .expect("custom server header should parse");
         assert_eq!(
@@ -3171,20 +3174,29 @@ h1_upgrade = "preserve"
         assert!(custom.validate().is_ok());
 
         let hidden: ServerConf = toml::from_str(
-            r#"addr = "127.0.0.1:3001"\nserver_header = false"#,
+            r#"
+addr = "127.0.0.1:3001"
+server_header = false
+"#,
         )
         .expect("disabled server header should parse");
         assert_eq!(Some(ServerHeader::Disabled(false)), hidden.server_header);
         assert!(hidden.validate().is_ok());
 
         let invalid: ServerConf = toml::from_str(
-            r#"addr = "127.0.0.1:3001"\nserver_header = true"#,
+            r#"
+addr = "127.0.0.1:3001"
+server_header = true
+"#,
         )
         .expect("boolean server header should parse before validation");
         assert!(invalid.validate().is_err());
 
         let invalid_value: ServerConf = toml::from_str(
-            r#"addr = "127.0.0.1:3001"\nserver_header = "bad\\r\\nheader""#,
+            r#"
+addr = "127.0.0.1:3001"
+server_header = "bad\\r\\nheader"
+"#,
         )
         .expect("header value should parse before validation");
         assert!(invalid_value.validate().is_err());
