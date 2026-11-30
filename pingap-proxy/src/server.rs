@@ -2957,7 +2957,7 @@ mod tests {
         assert!(!headers.contains_key("server"));
     }
 
-        /// L3-007/L3-008: unknown methods are refused with 405 and a single
+    /// L3-007/L3-008: unknown methods are refused with 405 and a single
     /// header field over 8 KiB with 431; the standard set (including
     /// OPTIONS/HEAD/PURGE) passes untouched.
     #[test]
