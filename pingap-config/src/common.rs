@@ -2352,7 +2352,8 @@ impl PingapConfig {
 #[cfg(test)]
 mod tests {
     use super::{
-        BasicConf, LocationConf, PluginCategory, ServerConf, UpstreamConf,
+        BasicConf, LocationConf, PluginCategory, ServerConf, ServerHeader,
+        UpstreamConf,
     };
     use super::{CATEGORY_BASIC, CATEGORY_UPSTREAM, convert_pingap_config};
     use super::{
