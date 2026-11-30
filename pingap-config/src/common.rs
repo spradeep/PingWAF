@@ -3195,7 +3195,7 @@ server_header = true
         let invalid_value: ServerConf = toml::from_str(
             r#"
 addr = "127.0.0.1:3001"
-server_header = "bad\\r\\nheader"
+server_header = "bad\r\nheader"
 "#,
         )
         .expect("header value should parse before validation");
