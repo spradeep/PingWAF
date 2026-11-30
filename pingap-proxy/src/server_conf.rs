@@ -402,7 +402,7 @@ mod tests {
         DEFAULT_PUBLIC_DOWNSTREAM_READ_TIMEOUT,
         DEFAULT_PUBLIC_DOWNSTREAM_WRITE_TIMEOUT,
         DEFAULT_PUBLIC_H2_IDLE_TIMEOUT, DEFAULT_PUBLIC_KEEPALIVE_REQUEST_LIMIT,
-        ServerConf, parse_from_conf,
+        ServerConf, ServerHeader, parse_from_conf,
     };
     use pingap_config::{PingapConfig, ServerConf as PingapServerConf};
     use pingora::protocols::l4::ext::TcpKeepalive;
