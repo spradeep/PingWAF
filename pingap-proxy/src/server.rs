@@ -1598,27 +1598,24 @@ const GZIP_DECODE_CHUNK: usize = 64 * 1024;
 /// The default remains the PingWAF identity stamp; an explicit disabled
 /// setting removes any value supplied by the origin.
 fn apply_server_header(
-    headers: &mut http::HeaderMap,
+    headers: &mut ResponseHeader,
     server_header: &Option<Option<String>>,
 ) {
     match server_header {
         None => {
-            headers.insert(
-                "server",
-                http::HeaderValue::from_static("pingwaf"),
-            );
+            if headers.insert_header("server", "pingwaf").is_err() {
+                headers.remove_header("server");
+            }
         },
         Some(Some(value)) => {
-            if let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) {
-                headers.insert("server", value);
-            } else {
+            if headers.insert_header("server", value.as_str()).is_err() {
                 // Configuration validation rejects invalid values. Fail closed
                 // here as well if a config is constructed without validation.
-                headers.remove("server");
+                headers.remove_header("server");
             }
         },
         Some(None) => {
-            headers.remove("server");
+            headers.remove_header("server");
         },
     }
 }
@@ -2513,7 +2510,7 @@ impl ProxyHttp for Server {
 
         // Apply the listener-level identity policy after response plugins so
         // an origin or plugin cannot override the configured edge value.
-        apply_server_header(&mut upstream_response.headers, &self.server_header);
+        apply_server_header(upstream_response, &self.server_header);
 
         // add server-timing response header. Plugins (the WAF) may have
         // stamped their own timings already: append instead of replacing, so
@@ -2936,25 +2933,25 @@ mod tests {
 
     #[test]
     fn server_response_header_can_be_customized_or_hidden() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert("server", http::HeaderValue::from_static("origin"));
+        let mut response = ResponseHeader::build(200, None).unwrap();
+        response.insert_header("server", "origin").unwrap();
 
-        apply_server_header(&mut headers, &None);
+        apply_server_header(&mut response, &None);
         assert_eq!(
             Some("pingwaf"),
-            headers.get("server").and_then(|value| value.to_str().ok())
+            response.headers.get("server").and_then(|value| value.to_str().ok())
         );
 
         let custom = Some(Some("ExampleEdge/2.0".to_string()));
-        apply_server_header(&mut headers, &custom);
+        apply_server_header(&mut response, &custom);
         assert_eq!(
             Some("ExampleEdge/2.0"),
-            headers.get("server").and_then(|value| value.to_str().ok())
+            response.headers.get("server").and_then(|value| value.to_str().ok())
         );
 
         let hidden = Some(None);
-        apply_server_header(&mut headers, &hidden);
-        assert!(!headers.contains_key("server"));
+        apply_server_header(&mut response, &hidden);
+        assert!(!response.headers.contains_key("server"));
     }
 
     /// L3-007/L3-008: unknown methods are refused with 405 and a single
