@@ -1433,7 +1433,7 @@ impl ServerConf {
             },
             Some(ServerHeader::Value(value))
                 if value.bytes().any(|byte| {
-                    (byte < 0x20 && byte != b'\\t') || byte == 0x7f
+                    (byte < 0x20 && byte != b'\t') || byte == 0x7f
                 }) =>
             {
                 return Err(Error::Invalid {
