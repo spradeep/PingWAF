@@ -144,6 +144,10 @@ pub struct Server {
     /// Comma-separated list of listening addresses (e.g. "127.0.0.1:8080,127.0.0.1:8081")
     addr: String,
 
+    /// Listener-specific HTTP `Server` response header policy.
+    /// None keeps the default; Some(None) suppresses the header.
+    server_header: Option<Option<String>>,
+
     /// Counter tracking total number of accepted connections since server start
     accepted: AtomicU64,
 
@@ -517,6 +521,7 @@ impl Server {
             accepted: AtomicU64::new(0),
             processing: AtomicI32::new(0),
             addr: conf.addr.clone(),
+            server_header: conf.server_header.clone(),
             log_parser: p,
             error_template: ErrorTemplate::new(&conf.error_template),
             tls_cipher_list: conf.tls_cipher_list.clone(),
@@ -1589,6 +1594,35 @@ const MAX_GZIP_DECODE_BYTES: usize = 8 * 1024 * 1024;
 /// bounded pieces instead of one oversized allocation.
 const GZIP_DECODE_CHUNK: usize = 64 * 1024;
 
+/// Applies the listener's configured `Server` response header policy.
+/// The default remains the PingWAF identity stamp; an explicit disabled
+/// setting removes any value supplied by the origin.
+fn apply_server_header(
+    headers: &mut http::HeaderMap,
+    server_header: &Option<Option<String>>,
+) {
+    match server_header {
+        None => {
+            headers.insert(
+                "server",
+                http::HeaderValue::from_static("pingwaf"),
+            );
+        },
+        Some(Some(value)) => {
+            if let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) {
+                headers.insert("server", value);
+            } else {
+                // Configuration validation rejects invalid values. Fail closed
+                // here as well if a config is constructed without validation.
+                headers.remove("server");
+            }
+        },
+        Some(None) => {
+            headers.remove("server");
+        },
+    }
+}
+
 /// Parses `[basic] upstream_accept_encoding` into the value to inject.
 ///
 /// Unset and `gzip` both mean "inject `Accept-Encoding: gzip`" - the default -
@@ -2477,11 +2511,9 @@ impl ProxyHttp for Server {
         self.handle_response_plugin(session, ctx, upstream_response)
             .await?;
 
-        // Identity stamp: every response leaving the edge says `server:
-        // pingwaf`, the way `server: cloudflare` does. Visitors and site
-        // owners see from the response alone that the edge served it, and a
-        // support request with the x-request-id is attributable in seconds.
-        let _ = upstream_response.insert_header("server", "pingwaf");
+        // Apply the listener-level identity policy after response plugins so
+        // an origin or plugin cannot override the configured edge value.
+        apply_server_header(&mut upstream_response.headers, &self.server_header);
 
         // add server-timing response header. Plugins (the WAF) may have
         // stamped their own timings already: append instead of replacing, so
@@ -2902,7 +2934,30 @@ mod tests {
         RequestHeader::build(method.as_bytes(), path.as_bytes(), None).unwrap()
     }
 
-    /// L3-007/L3-008: unknown methods are refused with 405 and a single
+    #[test]
+    fn server_response_header_can_be_customized_or_hidden() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("server", http::HeaderValue::from_static("origin"));
+
+        apply_server_header(&mut headers, &None);
+        assert_eq!(
+            Some("pingwaf"),
+            headers.get("server").and_then(|value| value.to_str().ok())
+        );
+
+        let custom = Some(Some("ExampleEdge/2.0".to_string()));
+        apply_server_header(&mut headers, &custom);
+        assert_eq!(
+            Some("ExampleEdge/2.0"),
+            headers.get("server").and_then(|value| value.to_str().ok())
+        );
+
+        let hidden = Some(None);
+        apply_server_header(&mut headers, &hidden);
+        assert!(!headers.contains_key("server"));
+    }
+
+        /// L3-007/L3-008: unknown methods are refused with 405 and a single
     /// header field over 8 KiB with 431; the standard set (including
     /// OPTIONS/HEAD/PURGE) passes untouched.
     #[test]

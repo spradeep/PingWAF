@@ -1236,11 +1236,26 @@ impl LocationConf {
     }
 }
 
+/// Value advertised in the HTTP `Server` response header.
+/// A string replaces the header value; `false` suppresses the header.
+/// Unset preserves PingWAF's default `pingwaf` value.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ServerHeader {
+    Value(String),
+    Disabled(bool),
+}
+
 /// Configuration for a server instance that handles incoming HTTP/HTTPS requests
 #[derive(Debug, Default, Deserialize, Clone, Serialize)]
 pub struct ServerConf {
     /// Address to listen on in format "host:port" or multiple addresses separated by commas
     pub addr: String,
+
+    /// HTTP `Server` response header. A string sets its value; `false` hides it.
+    /// Unset preserves the default `pingwaf` header.
+    #[serde(default)]
+    pub server_header: Option<ServerHeader>,
 
     /// Access log format string for request logging
     pub access_log: Option<String>,
@@ -1410,6 +1425,23 @@ impl ServerConf {
     /// 2. Check the locations are exists.
     /// 3. Parse access log layout success.
     fn validate_with_locations(&self, location_names: &[String]) -> Result<()> {
+        match &self.server_header {
+            Some(ServerHeader::Disabled(true)) => {
+                return Err(Error::Invalid {
+                    message: "server_header only accepts false when disabling the header".to_string(),
+                });
+            },
+            Some(ServerHeader::Value(value))
+                if value.bytes().any(|byte| {
+                    (byte < 0x20 && byte != b'\\t') || byte == 0x7f
+                }) =>
+            {
+                return Err(Error::Invalid {
+                    message: "server_header contains an invalid HTTP header value".to_string(),
+                });
+            },
+            _ => {},
+        }
         let mut v6_addrs = 0usize;
         let mut total = 0usize;
         // Every entry must parse, including an empty one: an empty `addr` is a
@@ -3124,6 +3156,38 @@ h1_upgrade = "preserve"
         conf.addr = "127.0.0.1:80".to_string();
         conf.ipv6_only = None;
         assert!(conf.validate_with_locations(&location_names).is_ok());
+    }
+
+    #[test]
+    fn test_server_header_conf() {
+        let custom: ServerConf = toml::from_str(
+            r#"addr = "127.0.0.1:3001"\nserver_header = "MyGateway/1.0""#,
+        )
+        .expect("custom server header should parse");
+        assert_eq!(
+            Some(ServerHeader::Value("MyGateway/1.0".to_string())),
+            custom.server_header
+        );
+        assert!(custom.validate().is_ok());
+
+        let hidden: ServerConf = toml::from_str(
+            r#"addr = "127.0.0.1:3001"\nserver_header = false"#,
+        )
+        .expect("disabled server header should parse");
+        assert_eq!(Some(ServerHeader::Disabled(false)), hidden.server_header);
+        assert!(hidden.validate().is_ok());
+
+        let invalid: ServerConf = toml::from_str(
+            r#"addr = "127.0.0.1:3001"\nserver_header = true"#,
+        )
+        .expect("boolean server header should parse before validation");
+        assert!(invalid.validate().is_err());
+
+        let invalid_value: ServerConf = toml::from_str(
+            r#"addr = "127.0.0.1:3001"\nserver_header = "bad\\r\\nheader""#,
+        )
+        .expect("header value should parse before validation");
+        assert!(invalid_value.validate().is_err());
     }
 
     #[test]

@@ -9,6 +9,12 @@
 #   "0.0.0.0:80,0.0.0.0:443,[::]:80" - listen on multiple ports
 addr = "0.0.0.0:6188"
 
+# HTTP Server response header for this listener.
+# Unset keeps the default "pingwaf" value; a string sets a custom value.
+# Set to false to remove the Server header entirely.
+# server_header = "MyGateway/1.0"
+# server_header = false
+
 # access log format (default none)
 # Supported short formats:
 # - "tiny": `{method} {uri} {status} {size_human} - {latency}ms`

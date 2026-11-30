@@ -110,6 +110,9 @@ rewrite = "^/api/(?<path>.+)$ /$1"
 [servers.test]
 addr = "127.0.0.1:6118"
 locations = ["github-api"]
+server_header = "MyGateway/1.0"
+
+# Set server_header = false to suppress the Server response header.
 ```
 
 ```hcl
