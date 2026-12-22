@@ -2490,7 +2490,7 @@
       "logRetentionRange": "请输入 1 到 3650 之间的天数。",
       "logRetentionSaved": "日志留存设置已保存",
       "logRetentionSkipStatic": "不保存静态资源访问日志",
-      "logRetentionSkipStaticDescription": "仅当请求未触发任何安全规则时跳过记录；被拦截或挑战的请求仍会记录。",
+      "logRetentionSkipStaticDescription": "仅跳过未触发安全事件的普通请求；被拦截、被挑战、返回服务器错误（5xx）或代理失败的请求仍会记录。",
       "logRetentionSuffixes": "静态资源后缀",
       "logRetentionSuffixesDescription": "请求路径以上述任一后缀结尾且未触发安全规则时，不记录访问日志。后缀为 1-10 位小写字母或数字。",
       "logRetentionSuffixPlaceholder": "输入后缀后按回车或逗号添加，如 png",

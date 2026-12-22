@@ -2560,11 +2560,9 @@ pub async fn start_data_plane(
         my_server.run_forever();
     });
 
-    // Access log entries are held until the response body completes so the
-    // log can carry the response payload. A client that disconnects mid-body
-    // never fires the end-of-stream callback, so stale entries are swept
-    // periodically: they are still emitted (flagged truncated) so the request
-    // never vanishes from the log, and the map cannot grow without bound.
+    // Body-inspection staging has its own expiry and tombstones. Access-log
+    // records are instead owned by the request context and finalized by the
+    // proxy's logging hook; a slow origin must not lose its log at this TTL.
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2574,7 +2572,7 @@ pub async fn start_data_plane(
             if swept > 0 {
                 info!(target: LOG_TARGET,
                     count = swept,
-                    "data plane: swept stale pending access entries"
+                    "data plane: swept stale WAF staging entries"
                 );
             }
         }

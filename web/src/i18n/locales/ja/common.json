@@ -2490,7 +2490,7 @@
       "logRetentionRange": "1〜3650 の日数を入力してください。",
       "logRetentionSaved": "ログ保持設定が保存されました",
       "logRetentionSkipStatic": "静的リソースのアクセスログを保存しない",
-      "logRetentionSkipStaticDescription": "セキュリティルールに一致しなかったリクエストのみ記録をスキップします。ブロックやチャレンジが発生したリクエストは引き続き記録されます。",
+      "logRetentionSkipStaticDescription": "セキュリティイベントが発生しなかった通常のリクエストのみ記録をスキップします。ブロック、チャレンジ、サーバーエラー（5xx）、プロキシ失敗時のリクエストは引き続き記録されます。",
       "logRetentionSuffixes": "静的リソースの拡張子",
       "logRetentionSuffixesDescription": "パスがこれらの拡張子のいずれかで終わり、セキュリティルールに一致しないリクエストはアクセスログに記録されません。拡張子は 1〜10 文字の小文字英数字です。",
       "logRetentionSuffixPlaceholder": "拡張子を入力して Enter またはカンマで追加（例: png）",

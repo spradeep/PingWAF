@@ -2668,8 +2668,9 @@ struct PendingAccess {
     /// What the body prefixes held here are charged against while the entry
     /// sits in the pool.
     body_charge: BodyCharge,
-    /// Response facts, present once `handle_response` held the entry back
-    /// for body capture.
+    /// Admission to the bounded enrichment pool; released on removal.
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Response facts, present once `handle_response` collected headers.
     response: Option<ResponseFacts>,
     /// The request produced at least one security event (WAF verdict,
     /// body-inspection event, …). Such requests are always access-logged,
@@ -2698,13 +2699,13 @@ struct ResponseFacts {
     body_size: u64,
     /// Content length announced by the response headers. Fallback for
     /// `body_size` when the body streamed no bytes (HEAD, 204/304, entries
-    /// swept before the body filter ran).
+    /// completed before the body filter ran).
     announced: u64,
     /// Whether the body prefix is worth keeping for the log, resolved once
     /// at the header phase. Byte counting is unconditional; this only gates
     /// storing body content.
     capture_body: bool,
-    /// The stream never finished; whatever arrived is all there was to log.
+    /// The exchange failed; whatever arrived is all there was to log.
     abandoned: bool,
     /// pingora cache phase for this response (`hit`/`miss`/…); empty when
     /// caching was not in play (plugin-generated answers, cache disabled).
@@ -2981,24 +2982,60 @@ impl Drop for LogBodyPrefix {
     }
 }
 
-/// How long a request may sit between `handle_request` and the end of its
-/// response body before the pending entry counts as abandoned.
+/// Expiry for lazy WAF staging (legacy exported name). This is not a
+/// request or access-log deadline.
 pub const PENDING_ACCESS_SWEEP_TTL: Duration = Duration::from_secs(45);
-/// Orphaned entries (e.g. upstream connect failures that bypass
-/// `handle_response`) are evicted once they outlive this window.
-const PENDING_ACCESS_TTL: Duration = Duration::from_secs(60);
+const DEFERRED_BODY_EVICTION_TTL: Duration = Duration::from_secs(60);
 
 /// Outstanding request-facts entries are capped: each carries up to 64 KiB
 /// of body prefix (and header vectors), so an unbounded map is a direct
-/// OOM lever on a small host. At the cap expired entries are evicted first;
-/// if it is still full the enrichment for the new request is dropped — every
-/// consumer treats a missing entry as a no-op, so the request itself is
-/// unaffected. (2026-10-17 audit: the old 65536-entry threshold allowed
-/// hundreds of MB of retained bodies under a slow-upstream flood.)
+/// OOM lever on a small host. Admission is non-blocking: at capacity, keep
+/// only minimal request facts in the request context for completion logging.
+/// Never evict a live request to admit another.
 const PENDING_ACCESS_MAX_ENTRIES: usize = 2048;
 
 static PENDING_ACCESS: LazyLock<DashMap<String, PendingAccess>> =
     LazyLock::new(DashMap::new);
+static PENDING_ACCESS_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| {
+        Arc::new(tokio::sync::Semaphore::new(PENDING_ACCESS_MAX_ENTRIES))
+    });
+const ACCESS_REGISTRATION_KEY: &str = "pingwaf.access_registration";
+
+/// Owns the pending access entry for exactly the lifetime of the request.
+/// Even if Pingora drops the request without invoking logging, its slot and
+/// retained body bytes are released. A missing map entry after an explicitly
+/// generated response is normal (it was already emitted).
+struct AccessRegistration {
+    request_id: String,
+    fallback: Option<Box<PendingAccess>>,
+}
+
+impl Drop for AccessRegistration {
+    fn drop(&mut self) {
+        drop(PENDING_ACCESS.remove(&self.request_id));
+    }
+}
+
+fn access_registration(ctx: &Ctx) -> Option<&AccessRegistration> {
+    ctx.features
+        .as_ref()?
+        .plugin_state
+        .as_ref()?
+        .get(ACCESS_REGISTRATION_KEY)?
+        .downcast_ref()
+}
+
+fn minimal_pending_access(ctx: &mut Ctx) -> Option<&mut PendingAccess> {
+    ctx.features
+        .as_mut()?
+        .plugin_state
+        .as_mut()?
+        .get_mut(ACCESS_REGISTRATION_KEY)?
+        .downcast_mut::<AccessRegistration>()?
+        .fallback
+        .as_deref_mut()
+}
 
 /// Body prefixes held by the entries of [`PENDING_ACCESS`]. The entry cap
 /// bounds the pool at 2048 exchanges; this bounds the bytes their request and
@@ -3008,7 +3045,7 @@ static PENDING_BODIES: BodyBudget = BodyBudget::new(LOG_BODY_BUDGET_BYTES);
 
 /// One pending entry's share of a [`BodyBudget`]. Returned on drop, so the
 /// bytes come back whichever path takes the entry out of the pool: shipped,
-/// answered by the plugin, swept, or evicted.
+/// answered by the plugin, completed, or dropped.
 struct BodyCharge {
     budget: &'static BodyBudget,
     held: usize,
@@ -3043,15 +3080,34 @@ impl Drop for BodyCharge {
     }
 }
 
-fn register_pending_access(request_id: &str, pending: PendingAccess) {
-    if PENDING_ACCESS.len() >= PENDING_ACCESS_MAX_ENTRIES {
-        PENDING_ACCESS.retain(|_, v| v.start.elapsed() < PENDING_ACCESS_TTL);
-        if PENDING_ACCESS.len() >= PENDING_ACCESS_MAX_ENTRIES {
-            // Fail-open on the enrichment only: no facts for this request.
-            return;
+/// Returns the unregistered entry when there is no enrichment slot.
+fn register_pending_access(
+    request_id: &str,
+    pending: PendingAccess,
+) -> Option<PendingAccess> {
+    register_pending_access_with_slots(
+        request_id,
+        pending,
+        &PENDING_ACCESS_SLOTS,
+    )
+}
+
+fn register_pending_access_with_slots(
+    request_id: &str,
+    mut pending: PendingAccess,
+    slots: &Arc<tokio::sync::Semaphore>,
+) -> Option<PendingAccess> {
+    let Ok(permit) = Arc::clone(slots).try_acquire_owned() else {
+        static SHED: AtomicU64 = AtomicU64::new(0);
+        let count = SHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            warn!(count, "access log enrichment full; keeping minimal facts");
         }
-    }
+        return Some(pending);
+    };
+    pending._permit = Some(permit);
     PENDING_ACCESS.insert(request_id.to_string(), pending);
+    None
 }
 
 /// Flags the pending access entry as security-relevant. Every path that
@@ -3086,7 +3142,7 @@ pub fn pending_path_bypasses_rate_limit(request_id: &str) -> bool {
 
 /// Backfills the request-body facts of a pending access entry once the
 /// request-body filter has seen the body. A no-op when the entry is gone
-/// (the request was already answered or swept).
+/// (the request was already answered or completed).
 ///
 /// The prefix is charged against the pool's body budget. When it does not
 /// fit, the entry records the size and logs the body as truncated instead.
@@ -3113,8 +3169,8 @@ fn amend_pending_access_body(
 ///
 /// Called by the OIDC plugin once a session has been validated, which happens
 /// after this entry was created: the WAF runs first in the chain. A no-op when
-/// the entry is gone (already answered or swept), which is why the caller does
-/// not depend on it.
+/// the entry is gone (already answered or completed), which is why the
+/// caller does not depend on it.
 pub fn amend_pending_access_identity(request_id: &str, identity: &str) {
     if identity.is_empty() {
         return;
@@ -3369,35 +3425,9 @@ enum StageAction {
     PassThrough,
 }
 
-/// Ships, or drops, entries whose exchange never completed: a client that
-/// vanished mid-body (or an upstream that died before responding) would
-/// otherwise leave its entry behind forever. Entries that already hold
-/// response facts are logged with what arrived; the rest are dropped. Runs
-/// off the data plane's periodic task.
+/// Sweep body-inspection staging only. Access records are cleaned up by
+/// the request's completion hook or its owning context's drop.
 pub fn sweep_stale_access(ttl: Duration) -> usize {
-    let expired: Vec<String> = PENDING_ACCESS
-        .iter()
-        .filter(|entry| entry.value().start.elapsed() >= ttl)
-        .map(|entry| entry.key().clone())
-        .collect();
-    let agent = PingWafAgent::instance();
-    let mut swept = 0;
-    for request_id in expired {
-        let Some((_, mut pending)) = PENDING_ACCESS.remove(&request_id) else {
-            continue;
-        };
-        swept += 1;
-        let Some(agent) = agent.as_ref() else {
-            continue;
-        };
-        if let Some(mut facts) = pending.response.take() {
-            if should_skip_access_log(agent, &pending) {
-                continue;
-            }
-            facts.abandoned = true;
-            emit_access(agent, &request_id, pending, facts);
-        }
-    }
     // Body-staging entries expire on their own deadline, not on a second,
     // longer timer. `created_at + ttl` used to remove them silently before
     // the deadline branch could run, so a client that sent headers and then
@@ -3424,7 +3454,7 @@ pub fn sweep_stale_access(ttl: Duration) -> usize {
         SWEPT_BODIES.insert(request_id.clone(), now + Duration::from_secs(300));
     }
     LAZY_WAF_STAGE.retain(|_, (created, _)| created.elapsed() < ttl);
-    swept + expired_bodies.len()
+    expired_bodies.len()
 }
 
 /// Security event for a body that was only partly inspected.
@@ -3480,7 +3510,7 @@ fn emit_access(
     let total_latency_ms = pending.start.elapsed().as_millis() as u64;
     let response_body_truncated = response.truncated();
     // Streaming counts the real bytes; the announced content length only
-    // fills in when nothing streamed (HEAD, 204/304, swept entries).
+    // fills in when nothing streamed (HEAD, 204/304, incomplete streams).
     let response_size = if response.body_size > 0 {
         response.body_size
     } else {
@@ -3539,15 +3569,17 @@ fn is_static_path(path: &str, suffixes: &[String]) -> bool {
     suffixes.iter().any(|s| s == &ext)
 }
 
-/// Skip decision for a proxied request's access entry: only when the
-/// deployment switched static-asset filtering on, the path is static, and
-/// the request produced no security event. Everything else — the filter off,
-/// an unknown suffix list, a WAF event, or an old control plane that never
-/// sent `log_settings` — logs as before (fail-open).
+/// Skip ordinary static traffic, never origin/edge server failures or
+/// exchanges with no known final status.
 fn should_skip_access_log(
     agent: &PingWafAgent,
     pending: &PendingAccess,
+    status: u32,
+    upstream_status: u32,
 ) -> bool {
+    if status == 0 || status >= 500 || upstream_status >= 500 {
+        return false;
+    }
     let Some(settings) = agent.log_settings() else {
         return false;
     };
@@ -3617,6 +3649,11 @@ pub(crate) fn emit_challenge_access(
         emit_generated_access(Some(&agent), &request_id, response);
         return;
     }
+    // At saturation the WAF already owns a minimal record. Let the
+    // completion hook emit it rather than inserting a duplicate here.
+    if access_registration(ctx).is_some() {
+        return;
+    }
     let req_header = session.req_header();
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut user_agent = String::new();
@@ -3684,6 +3721,7 @@ pub(crate) fn emit_challenge_access(
         request_body_truncated: false,
         body_limit: log_body_limit(),
         body_charge: BodyCharge::new(&PENDING_BODIES),
+        _permit: None,
         response: None,
         waf_triggered: false,
         // This entry is built for a response the plugin generated itself —
@@ -3692,8 +3730,9 @@ pub(crate) fn emit_challenge_access(
         path_bypasses_rate_limit: false,
         start: Instant::now(),
     };
-    PENDING_ACCESS.insert(request_id.clone(), pending);
-    emit_generated_access(Some(&agent), &request_id, response);
+    // This response is known now; no pending slot needs to be acquired.
+    let facts = ResponseFacts::from_generated(response, pending.body_limit);
+    emit_access(&agent, &request_id, pending, facts);
 }
 
 /// Header the WAF and every other edge defence stamps on a response they
@@ -5450,14 +5489,14 @@ impl Plugin for WafPlugin {
         let path_bypasses_rate_limit = path_bypass
             .as_ref()
             .is_some_and(|bypass| bypass.layers.skips("rate_limit"));
-        if agent.is_some() {
+        if agent.is_some() && access_registration(ctx).is_none() {
             // The request facts are left empty here and backfilled once the
             // engine has run: for a request that never reaches the body stage
             // they are *moved* from `RequestData` into this entry, so the
             // access log owns the strings instead of a second copy. Paths that
             // answer before the body stage backfill by copy (they return
             // immediately, so the clone is paid only on those cold paths).
-            register_pending_access(
+            let fallback = register_pending_access(
                 &request_id,
                 PendingAccess {
                     site_id: site_id.clone(),
@@ -5492,6 +5531,7 @@ impl Plugin for WafPlugin {
                     request_body_truncated: false,
                     body_limit,
                     body_charge: BodyCharge::new(&PENDING_BODIES),
+                    _permit: None,
                     response: None,
                     waf_triggered: false,
                     // Set when a path exception skips the challenge layer
@@ -5501,6 +5541,31 @@ impl Plugin for WafPlugin {
                     path_bypasses_rate_limit,
                     start: Instant::now(),
                 },
+            )
+            .map(|mut pending| {
+                // No additional body/header storage when admission fails.
+                // Keep the original request facts (before upstream rewrites).
+                pending.client_ip = client_ip.clone();
+                pending.method = method.clone();
+                pending.scheme = scheme.clone();
+                pending.protocol = protocol.clone();
+                pending.path = path.clone();
+                pending.query = query.clone();
+                pending.country_code = country.clone().unwrap_or_default();
+                pending.body_limit = 0;
+                pending.user_agent = String::new();
+                pending.referer = String::new();
+                Box::new(pending)
+            });
+            let features = ctx.features.get_or_insert_with(Default::default);
+            let states =
+                features.plugin_state.get_or_insert_with(Default::default);
+            states.insert(
+                ACCESS_REGISTRATION_KEY,
+                Box::new(AccessRegistration {
+                    request_id: request_id.clone(),
+                    fallback,
+                }),
             );
         }
 
@@ -6205,7 +6270,9 @@ impl Plugin for WafPlugin {
                     >= site_quota;
             if DEFERRED_BODY.len() >= max_entries {
                 DEFERRED_BODY
-                    .retain(|_, v| v.created_at.elapsed() < PENDING_ACCESS_TTL);
+                    .retain(|_, v| {
+                        v.created_at.elapsed() < DEFERRED_BODY_EVICTION_TTL
+                    });
             }
             if site_saturated || DEFERRED_BODY.len() >= max_entries {
                 // The staging pool is saturated: inspecting this body is not
@@ -6802,16 +6869,31 @@ impl Plugin for WafPlugin {
         );
         let _ = upstream_response.insert_header("server-timing", merged);
 
-        let Some(request_id) = ctx.state.request_id.clone() else {
-            return Ok(ResponsePluginResult::Unchanged);
-        };
-        // Without an agent nothing was registered at request time.
-        let Some(agent) = PingWafAgent::instance() else {
+        let Some(request_id) = ctx.state.request_id.as_deref() else {
             return Ok(ResponsePluginResult::Unchanged);
         };
         let status = upstream_response.status.as_u16();
-        let upstream_latency_ms =
-            ctx.timing.upstream_processing.unwrap_or(0).max(0) as u64;
+        if status < 200 && status != 101 {
+            return Ok(ResponsePluginResult::Unchanged);
+        }
+        let Some(mut entry) = PENDING_ACCESS.get_mut(request_id) else {
+            if let Some(pending) = minimal_pending_access(ctx) {
+                let mut facts = ResponseFacts::generated(status as u32);
+                facts.announced = announced_body_size(upstream_response);
+                facts.cache_status = cache_status;
+                pending.response = Some(facts);
+            }
+            return Ok(ResponsePluginResult::Unchanged);
+        };
+        let body_less = matches!(status, 101 | 204 | 205 | 304)
+            || entry.method.eq_ignore_ascii_case("HEAD");
+        let capture_body = !body_less
+            && entry.body_limit > 0
+            && should_capture_response_body(
+                &entry.method,
+                status,
+                upstream_response,
+            );
         let headers = cap_headers(upstream_response.headers.iter().filter_map(
             |(name, value)| {
                 value
@@ -6820,83 +6902,28 @@ impl Plugin for WafPlugin {
                     .map(|value| (name.as_str().to_string(), value))
             },
         ));
-
-        // Body-less responses (204/304, HEAD) never stream: finish them here
-        // with the announced content length. Everything else is held until
-        // the body phase so the log records the bytes actually sent —
-        // chunked responses announce no length at all.
-        enum HeaderOutcome {
-            /// Entry finished at the header phase; ship these facts now.
-            Immediate(ResponseFacts),
-            /// Entry held for the body phase to count streamed bytes.
-            Held,
-        }
-        let outcome = {
-            let Some(mut entry) = PENDING_ACCESS.get_mut(&request_id) else {
-                return Ok(ResponsePluginResult::Unchanged);
-            };
-            let capture_body = entry.body_limit > 0
-                && should_capture_response_body(
-                    &entry.method,
-                    status,
-                    upstream_response,
-                );
-            let body_less = status == 204
-                || status == 304
-                || entry.method.eq_ignore_ascii_case("HEAD");
-            if body_less {
-                HeaderOutcome::Immediate(ResponseFacts {
-                    status_code: status as u32,
-                    upstream_status: status as u32,
-                    upstream_addr: ctx.upstream.address.clone(),
-                    upstream_latency_ms,
-                    headers,
-                    body: None,
-                    body_size: announced_body_size(upstream_response),
-                    announced: 0,
-                    capture_body: false,
-                    abandoned: false,
-                    cache_status,
-                })
-            } else {
-                // The entry is held for the body phase, which counts the
-                // streamed bytes before shipping it. The identity is written
-                // now rather than there: a response whose body never reaches
-                // its end-of-stream — the client vanished, the upstream died
-                // mid-body — is shipped by the sweep instead, and the sweep
-                // has no request context to read it from. Writing it here
-                // means it survives whichever path the entry takes.
-                entry.user_identity = identity_from(
-                    ctx,
-                    std::mem::take(&mut entry.user_identity),
-                );
-                entry.response = Some(ResponseFacts {
-                    status_code: status as u32,
-                    upstream_status: status as u32,
-                    upstream_addr: ctx.upstream.address.clone(),
-                    upstream_latency_ms,
-                    headers,
-                    body: None,
-                    body_size: 0,
-                    announced: announced_body_size(upstream_response),
-                    capture_body,
-                    abandoned: false,
-                    cache_status,
-                });
-                HeaderOutcome::Held
-            }
-        };
-        if let HeaderOutcome::Immediate(facts) = outcome {
-            let Some((_, mut pending)) = PENDING_ACCESS.remove(&request_id)
-            else {
-                return Ok(ResponsePluginResult::Unchanged);
-            };
-            if should_skip_access_log(&agent, &pending) {
-                return Ok(ResponsePluginResult::Unchanged);
-            }
-            pending.user_identity = identity_from(ctx, pending.user_identity);
-            emit_access(&agent, &request_id, pending, facts);
-        }
+        entry.user_identity =
+            identity_from(ctx, std::mem::take(&mut entry.user_identity));
+        entry.response = Some(ResponseFacts {
+            status_code: status as u32,
+            upstream_status: ctx
+                .upstream
+                .status
+                .map_or(0, |s| s.as_u16() as u32),
+            upstream_addr: ctx.upstream.address.clone(),
+            upstream_latency_ms: ctx
+                .timing
+                .upstream_processing
+                .unwrap_or(0)
+                .max(0) as u64,
+            headers,
+            body: None,
+            body_size: 0,
+            announced: announced_body_size(upstream_response),
+            capture_body,
+            abandoned: false,
+            cache_status,
+        });
         Ok(ResponsePluginResult::Unchanged)
     }
 
@@ -6905,51 +6932,119 @@ impl Plugin for WafPlugin {
         _session: &mut Session,
         ctx: &mut Ctx,
         body: &mut Option<bytes::Bytes>,
-        end_of_stream: bool,
+        _end_of_stream: bool,
     ) -> pingora::Result<ResponseBodyPluginResult> {
-        let Some(request_id) = ctx.state.request_id.clone() else {
+        let Some(request_id) = ctx.state.request_id.as_deref() else {
             return Ok(ResponseBodyPluginResult::Unchanged);
         };
-        if end_of_stream {
-            // The response is complete: take the entry and ship it.
-            let Some((_, mut pending)) = PENDING_ACCESS.remove(&request_id)
-            else {
-                return Ok(ResponseBodyPluginResult::Unchanged);
-            };
-            pending.user_identity = identity_from(ctx, pending.user_identity);
-            let Some(agent) = PingWafAgent::instance() else {
-                return Ok(ResponseBodyPluginResult::Unchanged);
-            };
-            let Some(mut facts) = pending.response.take() else {
-                return Ok(ResponseBodyPluginResult::Unchanged);
-            };
-            // Body content is only kept when the header phase deemed it
-            // worth capturing; byte counting happens regardless.
-            let limit = if facts.capture_body {
-                pending.body_limit
-            } else {
-                0
-            };
-            if let Some(chunk) = body.as_ref() {
-                facts.absorb(chunk, limit);
+        let Some(mut entry) = PENDING_ACCESS.get_mut(request_id) else {
+            if let Some(pending) = minimal_pending_access(ctx)
+                && let Some(facts) = pending.response.as_mut()
+                && let Some(chunk) = body.as_ref()
+            {
+                facts.absorb(chunk, 0);
             }
-            if should_skip_access_log(&agent, &pending) {
-                return Ok(ResponseBodyPluginResult::Unchanged);
-            }
-            emit_access(&agent, &request_id, pending, facts);
-            return Ok(ResponseBodyPluginResult::Unchanged);
-        }
-        let Some(mut entry) = PENDING_ACCESS.get_mut(&request_id) else {
             return Ok(ResponseBodyPluginResult::Unchanged);
         };
         let entry = &mut *entry;
-        let Some(facts) = entry.response.as_mut() else {
-            return Ok(ResponseBodyPluginResult::Unchanged);
-        };
-        if let Some(chunk) = body.as_ref() {
+        if let Some(facts) = entry.response.as_mut()
+            && let Some(chunk) = body.as_ref()
+        {
             facts.absorb_held(chunk, entry.body_limit, &mut entry.body_charge);
         }
         Ok(ResponseBodyPluginResult::Unchanged)
+    }
+
+    fn handle_log(
+        &self,
+        session: &Session,
+        ctx: &mut Ctx,
+        error: Option<&pingora::Error>,
+    ) {
+        // Consume registration once, including HEAD, empty bodies, cache hits,
+        // errors that bypass response_filter and incomplete streams.
+        let Some(mut registration) = ctx
+            .features
+            .as_mut()
+            .and_then(|features| features.plugin_state.as_mut())
+            .and_then(|states| states.remove(ACCESS_REGISTRATION_KEY))
+            .and_then(|state| state.downcast::<AccessRegistration>().ok())
+        else {
+            return;
+        };
+        let request_id = &registration.request_id;
+        let (mut pending, minimal) =
+            if let Some((_, pending)) = PENDING_ACCESS.remove(request_id) {
+                (pending, false)
+            } else if let Some(fallback) = registration.fallback.take() {
+                (*fallback, true)
+            } else {
+                // A WAF-generated response has already emitted its access log.
+                return;
+            };
+        let Some(agent) = PingWafAgent::instance() else {
+            return;
+        };
+
+        pending.user_identity = identity_from(ctx, pending.user_identity);
+        let mut facts = pending
+            .response
+            .take()
+            .unwrap_or_else(|| ResponseFacts::generated(0));
+        let written = session.response_written().filter(|header| {
+            !header.status.is_informational() || header.status == 101
+        });
+        let status = written.map(|header| header.status).or(ctx.state.status);
+        if let Some(status) = status {
+            // A proxy failure can replace a response before its headers were
+            // written. Do not attach the superseded response's body to it.
+            if error.is_some() && facts.status_code != status.as_u16() as u32 {
+                facts = ResponseFacts::generated(status.as_u16() as u32);
+            } else {
+                facts.status_code = status.as_u16() as u32;
+            }
+        }
+        facts.upstream_status =
+            ctx.upstream.status.map_or(0, |s| s.as_u16() as u32);
+        facts.upstream_addr = ctx.upstream.address.clone();
+        facts.upstream_latency_ms =
+            ctx.timing.upstream_processing.unwrap_or(0).max(0) as u64;
+        facts.abandoned |= error.is_some();
+        if let Some(header) = written {
+            // The header snapshot collected by the response plugin can precede
+            // another plugin's modifications or a locally written error.
+            if !minimal {
+                facts.headers = cap_headers(header.headers.iter().filter_map(
+                    |(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_string(), value))
+                    },
+                ));
+            }
+            facts.announced = announced_body_size(header);
+        }
+        if minimal {
+            pending.request_body_size = session.body_bytes_read() as u64;
+        }
+        // Responses generated outside the response filter have no streamed
+        // byte counter of their own.
+        if facts.body_size == 0 {
+            facts.body_size = session.body_bytes_sent() as u64;
+        }
+        if error.is_none()
+            && !minimal
+            && should_skip_access_log(
+                &agent,
+                &pending,
+                facts.status_code,
+                facts.upstream_status,
+            )
+        {
+            return;
+        }
+        emit_access(&agent, request_id, pending, facts);
     }
 }
 
@@ -8709,6 +8804,7 @@ inspect_body = true"###,
                 request_body_truncated: false,
                 body_limit: 0,
                 body_charge: BodyCharge::new(&PENDING_BODIES),
+                _permit: None,
                 response: None,
                 waf_triggered: false,
                 path_bypasses_challenge: false,
@@ -8734,7 +8830,7 @@ inspect_body = true"###,
             protocol: "HTTP/2.0".to_string(),
         };
 
-        register_pending_access("facts-move", pending());
+        assert!(register_pending_access("facts-move", pending()).is_none());
         backfill_pending_facts_owned("facts-move", request.clone());
         {
             let entry = PENDING_ACCESS.get("facts-move").unwrap();
@@ -8749,7 +8845,7 @@ inspect_body = true"###,
         }
         PENDING_ACCESS.remove("facts-move");
 
-        register_pending_access("facts-copy", pending());
+        assert!(register_pending_access("facts-copy", pending()).is_none());
         backfill_pending_facts("facts-copy", &request);
         {
             let entry = PENDING_ACCESS.get("facts-copy").unwrap();
@@ -9108,6 +9204,142 @@ inspect_body = true"###,
         (session, ctx)
     }
 
+    /// A long wait for the first upstream byte is not an abandoned request.
+    #[tokio::test]
+    async fn test_slow_upstream_server_errors_are_logged_once() {
+        let (_guard, agent, _dir) = install_test_agent().await;
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+        for status in [503, 504] {
+            let (mut session, mut ctx) = run_clean_request(
+                &plugin,
+                "GET /slow HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            )
+            .await;
+            let id = ctx.state.request_id.clone().unwrap();
+            PENDING_ACCESS.get_mut(&id).unwrap().start =
+                Instant::now() - Duration::from_secs(65);
+            sweep_stale_access(PENDING_ACCESS_SWEEP_TTL);
+            assert!(PENDING_ACCESS.contains_key(&id));
+            assert!(agent.client.pop_log().await.is_none());
+
+            let mut response = ResponseHeader::build(status, None).unwrap();
+            ctx.upstream.status = Some(response.status);
+            plugin
+                .handle_response(&mut session, &mut ctx, &mut response)
+                .await
+                .unwrap();
+            // No body callback needed for a valid empty response.
+            plugin.handle_log(&session, &mut ctx, None);
+            let entry = agent.client.pop_log().await.unwrap();
+            assert_eq!(id, entry.request_id);
+            assert_eq!(status as u32, entry.response_status);
+            assert_eq!(status as u32, entry.upstream_status);
+            plugin.handle_log(&session, &mut ctx, None);
+            assert!(agent.client.pop_log().await.is_none());
+            assert!(!PENDING_ACCESS.contains_key(&id));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_proxy_failure_without_response_filter_is_logged() {
+        let (_guard, agent, _dir) = install_test_agent().await;
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+        let (session, mut ctx) = run_clean_request(
+            &plugin,
+            "GET /unreachable HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        ctx.state.status = Some(http::StatusCode::BAD_GATEWAY);
+        let error = pingora::Error::new_up(pingora::ErrorType::ReadError);
+        plugin.handle_log(&session, &mut ctx, Some(&error));
+        let log = agent.client.pop_log().await.unwrap();
+        assert_eq!(502, log.response_status);
+        assert_eq!(0, log.upstream_status);
+        plugin.handle_log(&session, &mut ctx, Some(&error));
+        assert!(agent.client.pop_log().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_access_context_drop_releases_unfinished_record() {
+        let (_guard, _agent, _dir) = install_test_agent().await;
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+        let (_session, ctx) = run_clean_request(
+            &plugin,
+            "GET /abandoned HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        let id = ctx.state.request_id.clone().unwrap();
+        assert!(PENDING_ACCESS.contains_key(&id));
+        drop(ctx);
+        assert!(!PENDING_ACCESS.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn test_minimal_access_record_survives_missing_enrichment_slot() {
+        let (_guard, agent, _dir) = install_test_agent().await;
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+        let (mut session, mut ctx) = run_clean_request(
+            &plugin,
+            "GET /assets/logo.png HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        let id = ctx.state.request_id.clone().unwrap();
+        // Model the cap-rejected registration without saturating the shared
+        // pool (other unit tests run concurrently).
+        let (_, mut pending) = PENDING_ACCESS.remove(&id).unwrap();
+        pending._permit = None;
+        pending.body_limit = 0;
+        pending.request_headers.clear();
+        let registration = ctx
+            .features
+            .as_mut()
+            .unwrap()
+            .plugin_state
+            .as_mut()
+            .unwrap()
+            .get_mut(ACCESS_REGISTRATION_KEY)
+            .unwrap()
+            .downcast_mut::<AccessRegistration>()
+            .unwrap();
+        registration.fallback = Some(Box::new(pending));
+        ctx.state.status = Some(http::StatusCode::SERVICE_UNAVAILABLE);
+        ctx.upstream.status = ctx.state.status;
+        let mut response = ResponseHeader::build(503, None).unwrap();
+        plugin
+            .handle_response(&mut session, &mut ctx, &mut response)
+            .await
+            .unwrap();
+        plugin
+            .handle_response_body(
+                &mut session,
+                &mut ctx,
+                &mut Some(bytes::Bytes::from_static(b"error")),
+                true,
+            )
+            .unwrap();
+        plugin.handle_log(&session, &mut ctx, None);
+        let log = agent.client.pop_log().await.unwrap();
+        assert_eq!(503, log.response_status);
+        assert_eq!(503, log.upstream_status);
+        assert_eq!("/assets/logo.png", log.path);
+        assert_eq!(5, log.response_body_size);
+        assert!(log.response_body.is_none());
+        plugin.handle_log(&session, &mut ctx, None);
+        assert!(agent.client.pop_log().await.is_none());
+    }
+
     /// A chunked upstream response (no content-length) still lands its real
     /// byte count in the access log: the entry is held until the body phase
     /// has counted every chunk. Body content stays out of the log when the
@@ -9142,6 +9374,8 @@ inspect_body = true"###,
         plugin
             .handle_response_body(&mut session, &mut ctx, &mut body, true)
             .unwrap();
+        assert!(agent.client.pop_log().await.is_none());
+        plugin.handle_log(&session, &mut ctx, None);
 
         let entry = agent.client.pop_log().await.unwrap();
         assert_eq!(200, entry.response_status);
@@ -9151,8 +9385,8 @@ inspect_body = true"###,
         assert!(agent.client.pop_log().await.is_none());
     }
 
-    /// HEAD (and 204/304) never stream a body: the entry completes at the
-    /// header phase with the announced content length.
+    /// HEAD (and 204/304) never stream a body: completion uses the
+    /// announced content length without requiring a body callback.
     #[tokio::test]
     async fn test_head_response_completes_with_announced_size() {
         let (_guard, agent, _dir) = install_test_agent().await;
@@ -9173,6 +9407,7 @@ inspect_body = true"###,
             .handle_response(&mut session, &mut ctx, &mut response)
             .await
             .unwrap();
+        plugin.handle_log(&session, &mut ctx, None);
 
         let entry = agent.client.pop_log().await.unwrap();
         assert_eq!(200, entry.response_status);
@@ -9204,17 +9439,15 @@ inspect_body = true"###,
             .await
             .unwrap();
 
-        // Simulate the sweep taking the entry before any body arrived.
-        let request_id = ctx.state.request_id.clone().unwrap();
-        let (_, mut pending) = PENDING_ACCESS.remove(&request_id).unwrap();
-        let mut facts = pending.response.take().unwrap();
-        facts.abandoned = true;
-        emit_access(&agent, &request_id, pending, facts);
+        // A connection failure can complete without a body callback.
+        let error = pingora::Error::new_up(pingora::ErrorType::ReadError);
+        plugin.handle_log(&session, &mut ctx, Some(&error));
 
         let entry = agent.client.pop_log().await.unwrap();
         assert_eq!(200, entry.response_status);
         assert_eq!(7777, entry.response_body_size);
         assert!(entry.response_body.is_none());
+        assert!(entry.response_body_truncated);
     }
 
     /// Installs an agent whose only site enforces mTLS, revoking `revoked`
@@ -9999,12 +10232,8 @@ inspect_body = true"###,
         assert_eq!("http", entry.scheme);
         assert_eq!("HTTP/1.1", entry.protocol);
 
-        // The pending entry was consumed: handle_response must not re-send.
-        let mut resp = ResponseHeader::build(200, None).unwrap();
-        plugin
-            .handle_response(&mut session, &mut ctx, &mut resp)
-            .await
-            .unwrap();
+        // The pending entry was consumed: completion must not re-send.
+        plugin.handle_log(&session, &mut ctx, None);
         assert!(agent.client.pop_log().await.is_none());
 
         // ── Passed request: metrics counted, access logged at response ──
@@ -10034,7 +10263,7 @@ inspect_body = true"###,
             .handle_response(&mut session, &mut ctx, &mut resp)
             .await
             .unwrap();
-        // A capturable payload holds the entry back until the body ends.
+        // A capturable payload holds the entry back until completion.
         assert!(agent.client.pop_log().await.is_none());
         plugin
             .handle_response_body(
@@ -10044,6 +10273,7 @@ inspect_body = true"###,
                 true,
             )
             .unwrap();
+        plugin.handle_log(&session, &mut ctx, None);
         let entry = agent.client.pop_log().await.unwrap();
         assert_eq!(request_id, entry.request_id);
         assert_eq!(200, entry.response_status);
@@ -10095,6 +10325,7 @@ inspect_body = true"###,
         plugin
             .handle_response_body(&mut session, &mut ctx, &mut None, true)
             .unwrap();
+        plugin.handle_log(&session, &mut ctx, None);
 
         let entry = agent.client.pop_log().await.unwrap();
         assert_eq!(request_id, entry.request_id);
@@ -10326,6 +10557,7 @@ inspect_body = true"###,
                 true,
             )
             .unwrap();
+        plugin.handle_log(&session, &mut ctx, None);
         let entry = agent.client.pop_log().await.unwrap();
 
         assert_eq!(
@@ -12694,12 +12926,36 @@ inspect_body = true"###,
             request_body_truncated: false,
             body_limit: 0,
             body_charge: BodyCharge::new(&PENDING_BODIES),
+            _permit: None,
             response: None,
             waf_triggered,
             path_bypasses_challenge: false,
             path_bypasses_rate_limit: false,
             start: Instant::now(),
         }
+    }
+
+    #[test]
+    fn access_enrichment_admission_is_bounded_and_releases_slot() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        assert!(
+            register_pending_access_with_slots(
+                "access-cap-first",
+                skip_pending("/slow", false),
+                &slots,
+            )
+            .is_none()
+        );
+        let rejected = register_pending_access_with_slots(
+            "access-cap-second",
+            skip_pending("/over-cap", false),
+            &slots,
+        );
+        assert!(rejected.is_some());
+        assert!(PENDING_ACCESS.contains_key("access-cap-first"));
+        assert!(!PENDING_ACCESS.contains_key("access-cap-second"));
+        drop(PENDING_ACCESS.remove("access-cap-first"));
+        assert_eq!(1, slots.available_permits());
     }
 
     /// A pending entry charged against `budget` instead of the shared pool,
@@ -12835,7 +13091,9 @@ inspect_body = true"###,
         // No log_settings at all: nothing is skipped (old control plane).
         assert!(!should_skip_access_log(
             &agent,
-            &skip_pending("/logo.png", false)
+            &skip_pending("/logo.png", false),
+            200,
+            200,
         ));
 
         // Filter on: static paths without a security event are skipped…
@@ -12853,17 +13111,34 @@ inspect_body = true"###,
             .unwrap();
         assert!(should_skip_access_log(
             &agent,
-            &skip_pending("/assets/logo.png?ver=1", false)
+            &skip_pending("/assets/logo.png?ver=1", false),
+            200,
+            200,
         ));
+        // Even a static path with no WAF event must retain server errors.
+        for (status, upstream) in
+            [(503, 503), (504, 504), (502, 0), (200, 503)]
+        {
+            assert!(!should_skip_access_log(
+                &agent,
+                &skip_pending("/assets/logo.png", false),
+                status,
+                upstream,
+            ));
+        }
         // …but a request that triggered a rule is always logged…
         assert!(!should_skip_access_log(
             &agent,
-            &skip_pending("/assets/logo.png", true)
+            &skip_pending("/assets/logo.png", true),
+            200,
+            200,
         ));
         // …as are non-static paths…
         assert!(!should_skip_access_log(
             &agent,
-            &skip_pending("/api/users", false)
+            &skip_pending("/api/users", false),
+            200,
+            200,
         ));
         // …and an empty suffix list skips nothing.
         agent
@@ -12880,7 +13155,9 @@ inspect_body = true"###,
             .unwrap();
         assert!(!should_skip_access_log(
             &agent,
-            &skip_pending("/assets/logo.png", false)
+            &skip_pending("/assets/logo.png", false),
+            200,
+            200,
         ));
 
         // Switch off: nothing is skipped again.
@@ -12898,7 +13175,9 @@ inspect_body = true"###,
             .unwrap();
         assert!(!should_skip_access_log(
             &agent,
-            &skip_pending("/assets/logo.png", false)
+            &skip_pending("/assets/logo.png", false),
+            200,
+            200,
         ));
     }
 

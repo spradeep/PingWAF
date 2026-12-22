@@ -2490,7 +2490,7 @@
       "logRetentionRange": "Enter a value between 1 and 3650 days.",
       "logRetentionSaved": "Log retention settings saved",
       "logRetentionSkipStatic": "Skip access logs for static assets",
-      "logRetentionSkipStaticDescription": "Only requests that trigger no security rule are skipped; blocked and challenged requests are still logged.",
+      "logRetentionSkipStaticDescription": "Only ordinary requests without a security event are skipped. Blocked, challenged, server-error (5xx), and failed proxy requests are still logged.",
       "logRetentionSuffixes": "Static asset suffixes",
       "logRetentionSuffixesDescription": "Requests whose path ends with any of these suffixes and triggers no security rule are not logged. Suffixes are 1-10 lowercase letters or digits.",
       "logRetentionSuffixPlaceholder": "Type a suffix and press Enter or comma, e.g. png",

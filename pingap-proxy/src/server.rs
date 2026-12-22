@@ -2614,10 +2614,15 @@ impl ProxyHttp for Server {
         // Ahead of the plugins: whatever they do with the response, the gzip
         // fallback decides first whether this body reaches the client encoded.
         self.apply_upstream_gzip_fallback(ctx, upstream_response);
+        // Record the origin's status before any response plugin rewrites it.
+        if !upstream_response.status.is_informational()
+            || upstream_response.status == 101
+        {
+            ctx.upstream.status = Some(upstream_response.status);
+        }
         self.handle_upstream_response_plugin(session, ctx, upstream_response)?;
         #[cfg(feature = "tracing")]
         inject_telemetry_headers(ctx, upstream_response);
-        ctx.upstream.status = Some(upstream_response.status);
 
         if ctx.state.status.is_none() {
             ctx.state.status = Some(upstream_response.status);
@@ -2869,7 +2874,7 @@ impl ProxyHttp for Server {
     async fn logging(
         &self,
         session: &mut Session,
-        _e: Option<&pingora::Error>,
+        e: Option<&pingora::Error>,
         ctx: &mut Self::CTX,
     ) where
         Self::CTX: Send + Sync,
@@ -2912,10 +2917,18 @@ impl ProxyHttp for Server {
                 .unwrap_or(&ctx.upstream.address);
             upstream_instance.release(inflight_addr);
         }
-        if ctx.state.status.is_none()
-            && let Some(header) = session.response_written()
+        // Prefer the actual final downstream header over the earlier origin
+        // status, including when a plugin replaced the origin response.
+        if let Some(header) = session.response_written()
+            && (!header.status.is_informational() || header.status == 101)
         {
             ctx.state.status = Some(header.status);
+        }
+        if let Some(plugins) = ctx.plugins.take() {
+            for (_, plugin) in plugins.iter() {
+                plugin.handle_log(session, ctx, e);
+            }
+            ctx.plugins = Some(plugins);
         }
         #[cfg(feature = "tracing")]
         // enable open telemetry and proxy upstream fail
@@ -3511,6 +3524,8 @@ value = 'proxy_set_headers = ["name:value"]'
     struct CountingPlugin {
         request_calls: Arc<AtomicUsize>,
         body_calls: Arc<AtomicUsize>,
+        logged_status: Arc<AtomicUsize>,
+        logged_errors: Arc<AtomicUsize>,
     }
 
     #[async_trait::async_trait]
@@ -3535,6 +3550,21 @@ value = 'proxy_set_headers = ["name:value"]'
             self.body_calls.fetch_add(1, Ordering::SeqCst);
             Ok(ResponseBodyPluginResult::Unchanged)
         }
+
+        fn handle_log(
+            &self,
+            _session: &Session,
+            ctx: &mut Ctx,
+            error: Option<&pingora::Error>,
+        ) {
+            self.logged_status.store(
+                ctx.state.status.map_or(0, |status| status.as_u16() as usize),
+                Ordering::SeqCst,
+            );
+            if error.is_some() {
+                self.logged_errors.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     struct CountingPluginProvider {
@@ -3555,6 +3585,35 @@ value = 'proxy_set_headers = ["name:value"]'
             plugin: Arc::new(plugin),
         })));
         (server, request_calls, body_calls)
+    }
+
+    /// A local proxy failure never calls response_filter. The logging hook
+    /// must still run completion plugins with the final downstream status.
+    #[tokio::test]
+    async fn test_proxy_failure_dispatches_completion_plugins() {
+        let plugin = CountingPlugin::default();
+        let logged_status = plugin.logged_status.clone();
+        let logged_errors = plugin.logged_errors.clone();
+        let server = new_server_with(Some(Arc::new(CountingPluginProvider {
+            plugin: Arc::new(plugin),
+        })));
+        let (mut session, _client) = new_duplex_session(
+            "GET /vicanso/pingap HTTP/1.1\r\nHost: github.com\r\n\r\n",
+        )
+        .await;
+        let mut ctx = Ctx::default();
+        server
+            .early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap();
+        let error = pingora::Error::new_up(pingora::ErrorType::ReadError);
+        let result = server
+            .fail_to_proxy(&mut session, &error, &mut ctx)
+            .await;
+        assert_eq!(502, result.error_code);
+        server.logging(&mut session, Some(&error), &mut ctx).await;
+        assert_eq!(502, logged_status.load(Ordering::SeqCst));
+        assert!(logged_errors.load(Ordering::SeqCst) > 0);
     }
 
     /// Regression for the pre-auth bypass reported in #215.

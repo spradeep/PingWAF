@@ -218,6 +218,19 @@ pub trait Plugin: Sync + Send {
         Ok(ResponseBodyPluginResult::Unchanged)
     }
 
+    /// Observes the completed exchange, including locally generated errors.
+    ///
+    /// Called from the proxy's logging hook even when response/body filters
+    /// did not run. Implementations must not block or write to the session.
+    #[inline]
+    fn handle_log(
+        &self,
+        _session: &Session,
+        _ctx: &mut Ctx,
+        _error: Option<&pingora::Error>,
+    ) {
+    }
+
     /// Processes an upstream response at a specified lifecycle step.
     ///
     /// # Parameters
