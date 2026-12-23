@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use pingwaf_proto::control_plane::{server_command::Payload, ServerCommand};
+use pingwaf_proto::control_plane::{server_command::Payload, LogQueueHealth, ServerCommand};
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
@@ -60,6 +60,7 @@ struct Inner {
     pending: HashMap<Uuid, VecDeque<ServerCommand>>,
     /// Counters of the last heartbeat on the live stream, one entry per agent.
     metrics: HashMap<Uuid, HeartbeatMetrics>,
+    log_queue: HashMap<Uuid, LogQueueHealth>,
     /// Why the data plane of an agent is not running the configuration it
     /// received, as of its last heartbeat. Absent when it applied in full.
     apply_errors: HashMap<Uuid, String>,
@@ -190,6 +191,7 @@ impl AgentRegistry {
         // empty and is filled by the opening heartbeat, which already carries
         // them.
         inner.metrics.remove(&agent_id);
+        inner.log_queue.remove(&agent_id);
         inner.apply_errors.remove(&agent_id);
         let drained = inner.pending.remove(&agent_id).unwrap_or_default();
         if !drained.is_empty() {
@@ -214,6 +216,7 @@ impl AgentRegistry {
             Some(current) if current == generation => {
                 inner.connected.remove(agent_id);
                 inner.metrics.remove(agent_id);
+                inner.log_queue.remove(agent_id);
                 inner.apply_errors.remove(agent_id);
                 tracing::debug!(%agent_id, "agent heartbeat stream closed");
             },
@@ -239,6 +242,7 @@ impl AgentRegistry {
         // the operator just disconnected must not keep reporting its last
         // heartbeat.
         inner.metrics.remove(agent_id);
+        inner.log_queue.remove(agent_id);
         inner.apply_errors.remove(agent_id);
     }
 
@@ -256,6 +260,7 @@ impl AgentRegistry {
                 dropped += 1;
             }
             inner.metrics.remove(agent_id);
+            inner.log_queue.remove(agent_id);
             inner.apply_errors.remove(agent_id);
             inner.config.remove(agent_id);
             inner.log_drops.remove(agent_id);
@@ -277,6 +282,29 @@ impl AgentRegistry {
         metrics: HeartbeatMetrics,
     ) {
         self.inner.write().await.metrics.insert(agent_id, metrics);
+    }
+
+    /// Latest volatile log queue report; an old agent's absent message
+    /// clears any previous report. Like live metrics, it is not persisted.
+    pub async fn record_log_queue(
+        &self,
+        agent_id: Uuid,
+        generation: u64,
+        report: Option<LogQueueHealth>,
+    ) {
+        let mut inner = self.inner.write().await;
+        if inner.connected.get(&agent_id).map(|c| c.generation) != Some(generation) {
+            return;
+        }
+        if let Some(report) = report {
+            inner.log_queue.insert(agent_id, report);
+        } else {
+            inner.log_queue.remove(&agent_id);
+        }
+    }
+
+    pub async fn log_queue(&self, agent_id: &Uuid) -> Option<LogQueueHealth> {
+        self.inner.read().await.log_queue.get(agent_id).cloned()
     }
 
     /// Last reported counters, one entry per agent that heartbeated on its
@@ -914,6 +942,23 @@ mod tests {
         assert!(!inner.config.contains_key(&agent));
         assert!(!inner.apply_errors.contains_key(&agent));
         assert!(!inner.pending.contains_key(&agent));
+    }
+
+    #[tokio::test]
+    async fn log_queue_health_is_unknown_for_old_agents_and_after_disconnect() {
+        let registry = AgentRegistry::new();
+        let id = Uuid::new_v4();
+        let (tx, _rx) = mpsc::channel(1);
+        let (generation, _) = registry.connect(id, tx).await;
+        assert!(registry.log_queue(&id).await.is_none());
+        let report = LogQueueHealth { pending_entries: 0, ..Default::default() };
+        registry.record_log_queue(id, generation, Some(report.clone())).await;
+        assert_eq!(Some(report.clone()), registry.log_queue(&id).await);
+        registry.record_log_queue(id, generation, None).await;
+        assert!(registry.log_queue(&id).await.is_none());
+        registry.record_log_queue(id, generation, Some(report)).await;
+        registry.disconnect(&id, generation).await;
+        assert!(registry.log_queue(&id).await.is_none());
     }
 
     fn counters(cpu_percent: f64, rps: u64) -> HeartbeatMetrics {

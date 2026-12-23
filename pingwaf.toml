@@ -78,6 +78,11 @@ cache_dir = "./data/cache"
 heartbeat_interval_secs = 30
 # Log shipping
 log_batch_size = 100
+# Volatile queue limits include ingress, pending and retained shipment.
+# Security events may use shared capacity, but access logs cannot use the reserve.
+log_buffer_max_entries = 2048
+log_buffer_max_bytes = 33554432
+log_security_reserve_percent = 25
 log_flush_interval_secs = 5
 max_body_log_size = 8192
 # Local fallback while disconnected from the control plane: `true` keeps

@@ -137,6 +137,8 @@ pub struct AgentResponse {
     /// while the control plane was unreachable, or the control plane refused
     /// to store them. `0` also for agents too old to report it.
     pub logs_dropped: u64,
+    /// None if the agent predates queue health or is disconnected.
+    pub log_queue: Option<pingwaf_proto::control_plane::LogQueueHealth>,
     pub api_key_id: Option<Uuid>,
     pub config_hash: Option<String>,
     /// The configuration hash this control plane last issued to the agent.
@@ -1423,6 +1425,7 @@ async fn enrich(
             status: row.status,
             status_reason: state.agents.apply_error(&row.id).await,
             logs_dropped: state.agents.log_drops(&row.id).await,
+            log_queue: state.agents.log_queue(&row.id).await,
             api_key_id: row.api_key_id,
             config_hash: row.config_hash,
             expected_config_hash,

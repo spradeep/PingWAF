@@ -475,7 +475,10 @@ server-side log batch size (`500`) are compiled-in constants with no override.
 | `cache_dir` | string | `./data/cache` (`--cache-dir`); the compiled-in struct default is `/var/lib/pingwaf/cache` and applies when the key is absent from the file | Local rule cache directory. On Unix the directory is `0700` and the snapshot files are `0600` (an older world-readable cache is tightened on load): the snapshot carries site TLS private keys, OIDC secrets and ACME credentials |
 | `fail_open` | bool | `true` | Local fallback while disconnected: `true` keeps serving with the last synced rules; `false` answers 503 for hosts without synced rules. The per-site failover policy (console → site → basic) and the control-plane-wide default (settings → defense) take precedence once synced |
 | `heartbeat_interval_secs` | int | `30` | Fallback heartbeat frequency, used only when the control plane hands no interval down at registration |
-| `log_batch_size` | int | `100` | Log entries before flush |
+| `log_batch_size` | int | `100` | Log entries before flush (independent of buffer capacity) |
+| `log_buffer_max_entries` | int | `2048` | Outstanding entries across ingress, pending and retained batches |
+| `log_buffer_max_bytes` | int | `33554432` | Accounted queue memory, including wire-copy allowance |
+| `log_security_reserve_percent` | int | `25` | Capacity reserved for security logs at ingress and in the total entry, byte and body budgets |
 | `log_flush_interval_secs` | int | `5` | Max time between flushes |
 | `max_body_log_size` | int | `8192` | Max body bytes to log per direction (request and response), 64 KiB ceiling, `0` disables body capture. Bodies held for logging are capped at 32 MiB for the in-flight requests and 32 MiB for the log queue: above the default, a busy node logs some entries without their body, marked truncated |
 | `metrics_ship_interval_secs` | int | `30` | Edge-metrics ship interval; `0` disables shipping |
@@ -486,8 +489,44 @@ Environment variables: `PINGWAF_SERVER_URL`, `PINGWAF_SERVER_CA_CERT`,
 `PINGWAF_SERVER_TLS_NAME`, `PINGWAF_API_KEY`,
 `PINGWAF_CACHE_DIR`, `PINGWAF_FAIL_OPEN`, `PINGWAF_HEARTBEAT_INTERVAL`,
 `PINGWAF_METRICS_SHIP_INTERVAL`, `PINGWAF_AUTO_UPGRADE`,
-`PINGWAF_UPGRADE_URL`. The three log settings and the reconnect
+`PINGWAF_UPGRADE_URL`. The log settings and the reconnect
 backoff constants (`1 s` doubling to `60 s`) have no environment variable.
+
+#### Bounded, volatile agent log buffer
+
+The independent ingress consumer continues to drain the bounded 2,048-slot
+channel during outages and application-level rejection/backoff. Admission is
+non-blocking. Access logs cannot use the security reserve; security events can
+use either the reserve or available shared capacity. If a class cannot obtain
+capacity, the newly arriving event is dropped, not an older accepted event.
+Bodies are shed before dropping an event under byte/body pressure. FIFO is
+preserved across accepted events, except for poison-entry isolation.
+
+The entry reservation is held from admission through ingress, pending, and
+retained in-flight batches, including stream references after cancellation.
+The accounting model reserves 2 MiB for stream/codec scratch, plus for each
+outstanding record twice its estimated heap footprint, four times its
+estimated encoded size, and 1 KiB for record/container overhead. The body
+budget remains separate. This is conservative estimated accounting, not an
+allocator-level RSS cap or a guarantee of total process memory. The 2,048
+entry/32 MiB defaults are provisional; do not increase to 8,192/64 MiB on a
+768 MiB all-in-one node without measuring peak RSS and data-plane latency.
+
+Reservations are released when ACKed, dropped, or permanently rejected and
+the final stream reference has gone away. On successful ACK, a short
+received count contributes to server-reported drops; transient failure or
+cancellation retains the batch, so duplicates are possible. Original event
+timestamps are preserved. Shutdown drains for a bounded period, then counts
+remaining entries as shutdown drops. No disk queue, restart persistence,
+per-entry ACK, or exactly-once guarantee is provided. Use an external log
+pipeline if durability across process or host restarts is required.
+
+New heartbeat reports include queue occupancy across all three stages,
+accounted memory, drop reasons and health. The oldest age may be absent
+if entries have only reached ingress. The agents REST response exposes
+the optional report; absent reports from older agents are unknown, not zero.
+Existing cumulative log-drop metrics remain available.
+
 
 In **agent mode the configuration file wins over these environment
 variables** (command-line flags still win) — `install.sh` keeps `server_url`,

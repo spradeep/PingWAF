@@ -77,6 +77,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "WafRuleException",
             "#[derive(serde::Serialize, serde::Deserialize)]",
         )
+        .type_attribute(
+            "LogQueueHealth",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
         .compile_protos(&protos, &includes)?;
 
     Ok(())

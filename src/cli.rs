@@ -289,6 +289,18 @@ pub struct AgentOpts {
     #[arg(long, default_value = "100")]
     pub log_batch_size: usize,
 
+    /// Total outstanding log entries (ingress, queue and in-flight).
+    #[arg(long, env = "PINGWAF_LOG_BUFFER_MAX_ENTRIES", default_value = "2048")]
+    pub log_buffer_max_entries: usize,
+
+    /// Accounted log buffer bytes, including wire copies and codec allowance.
+    #[arg(long, env = "PINGWAF_LOG_BUFFER_MAX_BYTES", default_value = "33554432")]
+    pub log_buffer_max_bytes: usize,
+
+    /// Percentage of log buffer capacity reserved for security events.
+    #[arg(long, env = "PINGWAF_LOG_SECURITY_RESERVE_PERCENT", default_value = "25")]
+    pub log_security_reserve_percent: usize,
+
     /// Log flush interval in seconds
     #[arg(long, default_value = "5")]
     pub log_flush_interval_secs: u64,
@@ -407,6 +419,18 @@ pub struct AllInOneOpts {
     /// Maximum log batch size before flush
     #[arg(long, default_value = "100")]
     pub log_batch_size: usize,
+
+    /// Total outstanding log entries (ingress, queue and in-flight).
+    #[arg(long, env = "PINGWAF_LOG_BUFFER_MAX_ENTRIES", default_value = "2048")]
+    pub log_buffer_max_entries: usize,
+
+    /// Accounted log buffer bytes, including wire copies and codec allowance.
+    #[arg(long, env = "PINGWAF_LOG_BUFFER_MAX_BYTES", default_value = "33554432")]
+    pub log_buffer_max_bytes: usize,
+
+    /// Percentage of log buffer capacity reserved for security events.
+    #[arg(long, env = "PINGWAF_LOG_SECURITY_RESERVE_PERCENT", default_value = "25")]
+    pub log_security_reserve_percent: usize,
 
     /// Log flush interval in seconds
     #[arg(long, default_value = "5")]

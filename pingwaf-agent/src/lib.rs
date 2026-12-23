@@ -163,6 +163,11 @@ impl PingWafAgent {
     /// If the server is unreachable, the agent operates from cached rules.
     pub async fn start(config: AgentConfig) -> anyhow::Result<Arc<Self>> {
         info!("Starting PingWAF agent...");
+        anyhow::ensure!(config.log_buffer_max_entries > 0, "log_buffer_max_entries must be positive");
+        anyhow::ensure!(config.log_buffer_max_bytes >= 2 * 1024 * 1024 + 4096,
+            "log_buffer_max_bytes must allow the 2 MiB stream reservation");
+        anyhow::ensure!((1..=99).contains(&config.log_security_reserve_percent),
+            "log_security_reserve_percent must be between 1 and 99");
 
         let agent_id = config.resolved_agent_id();
         let cache_dir = std::path::PathBuf::from(&config.cache_dir);
@@ -343,7 +348,7 @@ impl PingWafAgent {
             user_agent: event.user_agent,
             referer: String::new(),
         };
-        self.client.send_log(entry);
+        self.client.send_security_log(entry);
     }
 
     /// Log an access entry (non-blocking, queued for batch shipping).
@@ -449,6 +454,7 @@ impl PingWafAgent {
     /// Graceful shutdown — signals all background tasks to stop.
     pub async fn shutdown(&self) {
         info!("Shutting down PingWAF agent...");
+        self.client.drain_logs().await;
         self.client.shutdown();
 
         // Persist cache one final time

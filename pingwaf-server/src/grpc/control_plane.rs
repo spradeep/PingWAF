@@ -686,6 +686,7 @@ impl ControlPlaneTrait for ControlPlaneService {
         registry
             .record_heartbeat(agent_id, heartbeat_metrics(&first))
             .await;
+        registry.record_log_queue(agent_id, generation, first.log_queue.clone()).await;
         tokio::spawn(async move {
             if let Some(peer) = peer_ip {
                 persist_peer_ip(&db, agent_id, &peer).await;
@@ -720,6 +721,7 @@ impl ControlPlaneTrait for ControlPlaneService {
                 registry
                     .record_heartbeat(agent_id, heartbeat_metrics(&message))
                     .await;
+                registry.record_log_queue(agent_id, generation, message.log_queue.clone()).await;
                 persist_heartbeat(&db, agent_id, &message, &registry, &visible)
                     .await;
                 reconcile_agent_config(&db, &registry, agent_id, &message)

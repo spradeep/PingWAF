@@ -42,6 +42,15 @@ pub struct AgentConfig {
     /// Maximum log batch size before flush
     #[serde(default = "default_log_batch_size")]
     pub log_batch_size: usize,
+    /// Total outstanding records, including ingress and the retained batch.
+    #[serde(default = "default_log_buffer_max_entries")]
+    pub log_buffer_max_entries: usize,
+    /// Conservative budget for owned and serialized payloads (bytes).
+    #[serde(default = "default_log_buffer_max_bytes")]
+    pub log_buffer_max_bytes: usize,
+    /// Percent of entries, bytes, body and ingress capacity reserved for security.
+    #[serde(default = "default_log_security_reserve_percent")]
+    pub log_security_reserve_percent: usize,
     /// Maximum time to buffer logs before flush (seconds)
     #[serde(default = "default_log_flush_interval")]
     pub log_flush_interval_secs: u64,
@@ -98,6 +107,15 @@ fn default_cache_dir() -> String {
 fn default_log_batch_size() -> usize {
     100
 }
+fn default_log_buffer_max_entries() -> usize {
+    2048
+}
+fn default_log_buffer_max_bytes() -> usize {
+    32 * 1024 * 1024
+}
+fn default_log_security_reserve_percent() -> usize {
+    25
+}
 fn default_log_flush_interval() -> u64 {
     5
 }
@@ -135,6 +153,9 @@ impl Default for AgentConfig {
             heartbeat_interval_secs: default_heartbeat_interval(),
             cache_dir: default_cache_dir(),
             log_batch_size: default_log_batch_size(),
+            log_buffer_max_entries: default_log_buffer_max_entries(),
+            log_buffer_max_bytes: default_log_buffer_max_bytes(),
+            log_security_reserve_percent: default_log_security_reserve_percent(),
             log_flush_interval_secs: default_log_flush_interval(),
             max_body_log_size: default_max_body_log_size(),
             auto_upgrade: false,

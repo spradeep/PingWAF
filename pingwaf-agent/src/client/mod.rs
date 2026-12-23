@@ -13,7 +13,8 @@ use pingwaf_proto::control_plane::{
     self as proto, control_plane_client::ControlPlaneClient as ProtoClient,
 };
 
-use crate::body_budget::{BodyBudget, LOG_BODY_BUDGET_BYTES};
+mod log_queue;
+use log_queue::{DropReason, LogClass, LogQueue, QueuedLog};
 use crate::cache::{BlockedIpEntry, RuleCache};
 use crate::cert_events::{
     attribute_events, cert_event_buffer, CertAttribution,
@@ -118,10 +119,48 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
-    /// Body-prefix bytes this entry carries, both directions.
-    fn body_bytes(&self) -> usize {
-        self.request_body.as_ref().map_or(0, Vec::len)
-            + self.response_body.as_ref().map_or(0, Vec::len)
+    /// Allocated body capacity, not just the visible prefix length.
+    fn body_capacity(&self) -> usize {
+        self.request_body.as_ref().map_or(0, Vec::capacity)
+            .saturating_add(self.response_body.as_ref().map_or(0, Vec::capacity))
+    }
+
+    /// Conservative accounting charge: two owned payloads (local + wire),
+    /// plus four upper-bound encoded payloads (protobuf, compression,
+    /// framing and transport copies), plus queue/Arc bookkeeping. A fixed
+    /// stream scratch allowance is charged separately by LogQueue.
+    fn accounted_bytes(&self) -> usize {
+        let strings = [
+            &self.site_id, &self.request_id, &self.client_ip, &self.method,
+            &self.scheme, &self.host, &self.path, &self.query_string,
+            &self.protocol, &self.upstream_addr, &self.waf_action,
+            &self.waf_rule_id, &self.waf_enforced_rule_id, &self.waf_rule_name,
+            &self.waf_event_type, &self.waf_details, &self.user_identity,
+            &self.cache_status, &self.tls_version, &self.ja3_hash,
+            &self.country_code, &self.city, &self.user_agent, &self.referer,
+        ];
+        let mut heap = std::mem::size_of::<Self>().saturating_add(self.body_capacity());
+        let mut wire = 512usize;
+        for value in strings {
+            heap = heap.saturating_add(value.capacity());
+            wire = wire.saturating_add(value.len()).saturating_add(16);
+        }
+        for headers in [&self.request_headers, &self.response_headers] {
+            // Include unused hash buckets, control bytes and map entry slots.
+            heap = heap.saturating_add(headers.capacity().saturating_mul(96));
+            for (key, value) in headers {
+                heap = heap.saturating_add(key.capacity()).saturating_add(value.capacity());
+                wire = wire.saturating_add(key.len()).saturating_add(value.len()).saturating_add(32);
+            }
+        }
+        heap = heap.saturating_add(self.waf_matched_tags.capacity().saturating_mul(std::mem::size_of::<String>()));
+        for tag in &self.waf_matched_tags {
+            heap = heap.saturating_add(tag.capacity());
+            wire = wire.saturating_add(tag.len()).saturating_add(16);
+        }
+        wire = wire.saturating_add(self.request_body.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.response_body.as_ref().map_or(0, Vec::len));
+        heap.saturating_mul(2).saturating_add(wire.saturating_mul(4)).saturating_add(1024)
     }
 
     /// Drops the body prefixes and flags each dropped one as truncated, so
@@ -199,15 +238,8 @@ pub struct ControlPlaneClient {
     rule_cache: Arc<RuleCache>,
     /// Shared metrics collector
     metrics: Arc<MetricsCollector>,
-    /// Channel for queuing log entries (bounded to prevent memory exhaustion)
-    log_sender: mpsc::Sender<LogEntry>,
-    /// Body-prefix bytes of the entries waiting in the queue. The queue is
-    /// capped by entry count; this caps what those entries can pin.
-    queued_bodies: BodyBudget,
-    /// The queue's receiving end and the batch being shipped. Owned by the
-    /// client rather than the shipper task, so a reconnect resumes with the
-    /// entries the previous session had not delivered.
-    log_state: Arc<tokio::sync::Mutex<LogShipState>>,
+    /// Volatile admission, pending FIFO and reconnect-safe retained batch.
+    log_queue: Arc<LogQueue>,
     /// Optional command handlers
     command_handlers: Arc<tokio::sync::RwLock<CommandHandlers>>,
     /// Buffered host probe samples, shipped with each heartbeat
@@ -240,13 +272,12 @@ impl ControlPlaneClient {
         rule_cache: Arc<RuleCache>,
         metrics: Arc<MetricsCollector>,
     ) -> Self {
-        // Bounded on purpose: entries carry headers plus a body prefix
-        // (8-64 KiB each), so 16384 entries could pin ~1 GB while the
-        // control plane is unreachable (2026-10-17 audit). 2048 caps the
-        // entries, `queued_bodies` caps the body bytes they hold; entries
-        // beyond the first are dropped and counted in `send_log`, bodies
-        // beyond the second are shed there.
-        let (log_tx, log_rx) = mpsc::channel(2048);
+        let log_queue = Arc::new(LogQueue::new(
+            config.log_buffer_max_entries,
+            config.log_buffer_max_bytes,
+            config.log_security_reserve_percent,
+            Arc::clone(&metrics),
+        ));
         let retry_delay_ms = AtomicU64::new(config.reconnect_initial_delay_ms);
 
         // A purge is actionable without the host application: the edge cache
@@ -283,12 +314,7 @@ impl ControlPlaneClient {
             shutdown_signal: Arc::new(AtomicBool::new(false)),
             rule_cache,
             metrics,
-            log_sender: log_tx,
-            queued_bodies: BodyBudget::new(LOG_BODY_BUDGET_BYTES),
-            log_state: Arc::new(tokio::sync::Mutex::new(LogShipState {
-                receiver: log_rx,
-                backlog: LogBacklog::default(),
-            })),
+            log_queue,
             command_handlers: Arc::new(tokio::sync::RwLock::new(handlers)),
             probe: Arc::new(ProbeBuffer::new()),
             flush_notify: Arc::new(tokio::sync::Notify::new()),
@@ -313,55 +339,20 @@ impl ControlPlaneClient {
     /// count reaches the control plane with the next heartbeat. If only the
     /// queue's body budget is exhausted, the entry is queued without its body
     /// prefixes, flagged as truncated.
-    pub fn send_log(&self, mut entry: LogEntry) {
-        static DROPPED: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        static BODIES_SHED: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let mut body_bytes = entry.body_bytes();
-        if body_bytes > 0 && !self.queued_bodies.try_reserve(body_bytes) {
-            entry.shed_bodies();
-            body_bytes = 0;
-            let shed = BODIES_SHED
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            if shed == 1 || shed.is_multiple_of(1024) {
-                warn!(
-                    shed,
-                    "Log queue body budget exhausted, queueing entries \
-                     without their bodies"
-                );
-            }
-        }
-        if let Err(e) = self.log_sender.try_send(entry) {
-            self.queued_bodies.release(body_bytes);
-            self.metrics.record_logs_dropped(1);
-            match e {
-                mpsc::error::TrySendError::Full(_) => {
-                    // One warning per drop made an unreachable control plane
-                    // flood the agent's own log. Report on the first drop and
-                    // then every 1024th, with the running total.
-                    let dropped = DROPPED
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                        + 1;
-                    if dropped == 1 || dropped.is_multiple_of(1024) {
-                        warn!(dropped, "Log buffer full, dropping entries");
-                    }
-                },
-                mpsc::error::TrySendError::Closed(_) => {
-                    debug!("Log channel closed, dropping entry");
-                },
-            }
-        }
+    pub fn send_log(&self, entry: LogEntry) {
+        self.log_queue.send(entry, LogClass::Access);
     }
 
-    /// Pop the next queued log entry without the shipper task running.
-    /// Only compiled with the `test-util` feature.
+    /// Explicit producer classification protects security admission even
+    /// when access logs saturate the ingress channel.
+    pub fn send_security_log(&self, entry: LogEntry) {
+        self.log_queue.send(entry, LogClass::Security);
+    }
+
+    /// Pop the next queued log entry without starting the consumer.
     #[cfg(feature = "test-util")]
     pub async fn pop_log(&self) -> Option<LogEntry> {
-        let entry = self.log_state.lock().await.receiver.try_recv().ok()?;
-        self.queued_bodies.release(entry.body_bytes());
-        Some(entry)
+        Arc::try_unwrap(self.log_queue.test_pop()?).ok().map(|item| item.entry)
     }
 
     /// Builds a control-plane client with the message limits and compression
@@ -466,6 +457,10 @@ impl ControlPlaneClient {
             Arc::clone(&self.shutdown_signal),
         );
 
+        // Ingestion is independent of connection/registration/retries.
+        let queue = Arc::clone(&self.log_queue);
+        handles.push(tokio::spawn(async move { queue.consume().await; }));
+
         // Spawn the connection manager with reconnection logic
         let this = Arc::clone(self);
         let handle = tokio::spawn(async move {
@@ -549,7 +544,11 @@ impl ControlPlaneClient {
                 self.retry_delay_ms.load(Ordering::Relaxed),
             );
 
-            match self.try_connect_and_run().await {
+            let result = tokio::select! {
+                result = self.try_connect_and_run() => result,
+                _ = self.wait_for_shutdown() => break,
+            };
+            match result {
                 Ok(()) => {
                     // Clean disconnect (server closed connection gracefully)
                     info!("Disconnected from control plane, will reconnect");
@@ -594,6 +593,7 @@ impl ControlPlaneClient {
             );
             self.retry_delay_ms.store(next, Ordering::Relaxed);
         }
+        self.connected.store(false, Ordering::Relaxed);
     }
 
     /// Try to connect, register, and run the heartbeat + log shipper.
@@ -916,6 +916,7 @@ impl ControlPlaneClient {
         let shutdown = Arc::clone(&self.shutdown_signal);
         let probe = Arc::clone(&self.probe);
 
+        let log_queue = Arc::clone(&self.log_queue);
         let sender_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(heartbeat_interval);
             interval.set_missed_tick_behavior(
@@ -962,6 +963,7 @@ impl ControlPlaneClient {
                     config_hash: rule_cache.config_hash().to_string(),
                     config_apply_error,
                     logs_dropped_total: metrics.logs_dropped_total(),
+                    log_queue: Some(log_queue.health()),
                     // Per-site edge cache disk usage, straight from the quota
                     // ledger; this is what the control plane's
                     // `/api/v1/cache/status` reports.
@@ -1266,110 +1268,59 @@ impl ControlPlaneClient {
         let mut sink = GrpcLogSink {
             client: Self::new_proto_client(channel),
             agent_token: self.agent_token.load_full(),
+            agent_id: agent_id.to_owned(),
         };
-        let mut state = self.log_state.lock().await;
-        let LogShipState { receiver, backlog } = &mut *state;
-        // Entries carried over from the previous session were stamped with
-        // the identity it had registered under.
-        backlog.restamp(agent_id);
-        let batch_cap = self.config.log_batch_size.max(1);
-
-        let flush_interval =
-            Duration::from_secs(self.config.log_flush_interval_secs.max(1));
-        let mut interval = tokio::time::interval(flush_interval);
-        interval
-            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
+        let mut backlog = self.log_queue.lease().ok_or_else(|| anyhow::anyhow!("log shipper already active"))?;
+        let batch_cap = self.config.log_batch_size.max(1).min(self.config.log_buffer_max_entries.max(1));
+        let mut interval = tokio::time::interval(Duration::from_secs(self.config.log_flush_interval_secs.max(1)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut forced_batches = 0;
         loop {
             if self.shutdown_signal.load(Ordering::Relaxed) {
-                // Flush remaining logs before shutdown
-                self.flush_backlog(backlog, &mut sink).await;
                 break;
             }
-
-            tokio::select! {
-                // A full batch the control plane has not taken stops the
-                // intake: the queue behind it then holds the backlog, and
-                // what overflows is dropped (and counted) in `send_log`.
-                entry = receiver.recv(), if backlog.len() < batch_cap => {
-                    match entry {
-                        Some(log_entry) => {
-                            backlog.push(self.dequeue(agent_id, log_entry));
-                            // Flush when the batch is full - unless the last
-                            // attempt failed, which waits for the next tick
-                            // rather than retrying on every entry.
-                            if backlog.len() >= batch_cap && !backlog.stalled {
-                                self.flush_backlog(backlog, &mut sink).await;
-                            }
-                        }
-                        None => {
-                            // Channel closed
-                            debug!("Log channel closed");
-                            break;
-                        }
-                    }
+            self.log_queue.fill(&mut backlog, batch_cap);
+            if forced_batches > 0 && backlog.len() != 0 {
+                self.flush_backlog(&mut backlog, &mut sink).await;
+                forced_batches -= 1;
+                if backlog.stalled {
+                    forced_batches = 0;
                 }
+                continue;
+            }
+            if self.log_queue.pending_count() == 0 {
+                forced_batches = 0;
+            }
+            if !backlog.stalled && (backlog.len() >= batch_cap || (self.log_queue.is_closing() && backlog.len() != 0)) {
+                self.flush_backlog(&mut backlog, &mut sink).await;
+                // Yield to other data-plane tasks while draining a large backlog.
+                tokio::task::yield_now().await;
+                continue;
+            }
+            tokio::select! {
+                _ = self.log_queue.ready.notified() => {},
                 _ = interval.tick() => {
-                    // Periodic flush
-                    self.flush_backlog(backlog, &mut sink).await;
+                    self.flush_backlog(&mut backlog, &mut sink).await;
                 }
                 _ = self.flush_notify.notified() => {
-                    // A server-initiated flush: ship the current batch now,
-                    // then drain whatever arrived while the RPC was in
-                    // flight — up to one batch, so a flood cannot turn a
-                    // single command into an unbounded send loop.
-                    self.flush_backlog(backlog, &mut sink).await;
-                    while backlog.len() < batch_cap {
-                        match receiver.try_recv() {
-                            Ok(entry) => {
-                                backlog.push(self.dequeue(agent_id, entry))
-                            },
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                debug!("Log channel closed");
-                                break;
-                            },
-                        }
-                    }
-                    if !backlog.stalled {
-                        self.flush_backlog(backlog, &mut sink).await;
-                    }
-                    // The next periodic flush measures from now, not from
-                    // the tick that was interrupted mid-cycle.
+                    // Flush up to two batches, including ingress entries that
+                    // the independent consumer has not transferred yet.
+                    forced_batches = 2;
                     interval.reset();
                 }
-                _ = self.wait_for_shutdown() => {
-                    self.flush_backlog(backlog, &mut sink).await;
-                    break;
-                }
+                _ = self.wait_for_shutdown() => break,
             }
         }
-
         Ok(())
     }
 
-    /// Converts an entry taken off the queue for the batch, returning its
-    /// body bytes to the queue's budget. The batch is not charged: it is
-    /// bounded by `log_batch_size`.
-    fn dequeue(&self, agent_id: &str, entry: LogEntry) -> proto::LogEntry {
-        self.queued_bodies.release(entry.body_bytes());
-        Self::convert_log_entry(agent_id, entry)
-    }
-
-    /// Ships the backlog and accounts for what the control plane refused.
-    async fn flush_backlog(
-        &self,
-        backlog: &mut LogBacklog,
-        sink: &mut impl LogSink,
-    ) {
+    /// Account terminal results exactly once; failed/cancelled shipments
+    /// retain their allocations and original timestamps.
+    async fn flush_backlog(&self, backlog: &mut LogBacklog, sink: &mut impl LogSink) {
         let dropped = backlog.flush(sink).await;
-        if dropped > 0 {
-            let total = self.metrics.record_logs_dropped(dropped as u64);
-            error!(
-                dropped,
-                total, "dropped log entries the control plane refused to store"
-            );
-        }
+        self.log_queue.dropped(DropReason::Rejected, dropped.rejected);
+        self.log_queue.dropped(DropReason::ServerDiscard, dropped.server);
+        self.log_queue.update_batch(backlog);
     }
 
     /// Run the certificate-event shipping loop.
@@ -1490,15 +1441,12 @@ impl ControlPlaneClient {
     }
 
     /// Convert a local LogEntry to the proto LogEntry type.
-    fn convert_log_entry(agent_id: &str, entry: LogEntry) -> proto::LogEntry {
+    fn convert_log_entry(agent_id: &str, entry: LogEntry, timestamp: prost_types::Timestamp) -> proto::LogEntry {
         proto::LogEntry {
             agent_id: agent_id.to_string(),
             site_id: entry.site_id,
             request_id: entry.request_id,
-            timestamp: Some(prost_types::Timestamp {
-                seconds: chrono::Utc::now().timestamp(),
-                nanos: 0,
-            }),
+            timestamp: Some(timestamp),
             client_ip: entry.client_ip,
             method: entry.method,
             scheme: entry.scheme,
@@ -1550,10 +1498,16 @@ impl ControlPlaneClient {
         }
     }
 
+    /// Stop admitting logs and allow a bounded drain while connected.
+    pub async fn drain_logs(&self) {
+        self.log_queue.drain(Duration::from_secs(2)).await;
+    }
+
     /// Signal the client to shut down gracefully.
     pub fn shutdown(&self) {
         info!("Initiating agent shutdown");
         self.shutdown_signal.store(true, Ordering::Relaxed);
+        self.log_queue.abandon();
         // A debounced rule update may still be waiting for the flush loop.
         self.rule_cache.flush_rule_cache_if_dirty();
     }
@@ -2260,6 +2214,8 @@ fn get_total_memory() -> u64 {
 enum ShipOutcome {
     /// The control plane stored the entries.
     Accepted,
+    /// Terminal successful ACK with fewer received entries.
+    AcceptedWithDrops(usize),
     /// The link, or the control plane as a whole, failed. Nothing says the
     /// entries are at fault: they are kept and sent again.
     Unavailable,
@@ -2294,7 +2250,7 @@ trait LogSink {
     /// Ships `entries[range]` as one request.
     async fn ship(
         &mut self,
-        entries: Arc<Vec<proto::LogEntry>>,
+        entries: Arc<Vec<Arc<QueuedLog>>>,
         range: std::ops::Range<usize>,
     ) -> ShipOutcome;
 }
@@ -2302,20 +2258,44 @@ trait LogSink {
 struct GrpcLogSink {
     client: ProtoClient<Channel>,
     agent_token: Option<Arc<String>>,
+    agent_id: String,
+}
+
+fn ack_outcome(ack: &proto::LogAck, submitted: usize) -> ShipOutcome {
+    if !ack.success {
+        return ShipOutcome::Unavailable;
+    }
+    let missing = (submitted as u64).saturating_sub(ack.received_count) as usize;
+    if missing == 0 {
+        ShipOutcome::Accepted
+    } else {
+        ShipOutcome::AcceptedWithDrops(missing)
+    }
 }
 
 impl LogSink for GrpcLogSink {
     async fn ship(
         &mut self,
-        entries: Arc<Vec<proto::LogEntry>>,
+        entries: Arc<Vec<Arc<QueuedLog>>>,
         range: std::ops::Range<usize>,
     ) -> ShipOutcome {
         let count = range.len();
+        // Do not create another serialized copy while a cancelled attempt
+        // still owns the old batch (or an entry shared with an old batch).
+        if Arc::strong_count(&entries) > 2
+            || entries[range.clone()].iter().any(|entry| Arc::strong_count(entry) > 1)
+        {
+            return ShipOutcome::Unavailable;
+        }
         // The request stream reads from the shared batch and copies one
         // entry at a time as it is encoded, instead of duplicating the whole
         // batch (bodies included) before the call.
+        let agent_id = self.agent_id.clone();
         let mut request = tonic::Request::new(tokio_stream::iter(
-            range.map(move |index| entries[index].clone()),
+            range.map(move |index| {
+                let item = &entries[index];
+                ControlPlaneClient::convert_log_entry(&agent_id, item.entry.clone(), item.timestamp.clone())
+            }),
         ));
         attach_agent_token(&mut request, &self.agent_token);
         match self.client.ship_logs(request).await {
@@ -2327,7 +2307,7 @@ impl LogSink for GrpcLogSink {
                         received = ack.received_count,
                         "Flushed logs to server"
                     );
-                    ShipOutcome::Accepted
+                    ack_outcome(&ack, count)
                 } else {
                     // The server lost the stream part-way through reading
                     // it: a broken link, not a verdict on the entries.
@@ -2352,13 +2332,13 @@ impl LogSink for GrpcLogSink {
     }
 }
 
-/// The log shipper's state that outlives a control-plane session.
-struct LogShipState {
-    receiver: mpsc::Receiver<LogEntry>,
-    backlog: LogBacklog,
+#[derive(Default, Debug, PartialEq, Eq)]
+struct DropCounts {
+    rejected: usize,
+    server: usize,
 }
 
-/// Log entries converted for the wire and not yet stored by the control
+/// Log entries not yet stored by the control
 /// plane.
 ///
 /// Entries leave only when the control plane has stored them or has singled
@@ -2366,7 +2346,7 @@ struct LogShipState {
 /// session ended, leaves them in place for the next attempt.
 struct LogBacklog {
     /// Shared with the request stream of the shipment in flight.
-    entries: Arc<Vec<proto::LogEntry>>,
+    entries: Arc<Vec<Arc<QueuedLog>>>,
     /// Consecutive shipments of the whole batch the control plane refused.
     rejections: u32,
     /// Refusals needed before the next one-by-one pass.
@@ -2392,18 +2372,8 @@ impl LogBacklog {
         self.entries.len()
     }
 
-    fn push(&mut self, entry: proto::LogEntry) {
+    fn push(&mut self, entry: Arc<QueuedLog>) {
         Arc::make_mut(&mut self.entries).push(entry);
-    }
-
-    /// Re-stamps the entries with the identity of the current session.
-    fn restamp(&mut self, agent_id: &str) {
-        if self.entries.iter().all(|entry| entry.agent_id == agent_id) {
-            return;
-        }
-        for entry in Arc::make_mut(&mut self.entries) {
-            entry.agent_id = agent_id.to_string();
-        }
     }
 
     /// Removes the first `count` entries.
@@ -2422,28 +2392,27 @@ impl LogBacklog {
     ///
     /// A batch that could not be delivered is kept whole. Only repeated
     /// refusals by the control plane lead to [`Self::isolate`].
-    async fn flush(&mut self, sink: &mut impl LogSink) -> usize {
+    async fn flush(&mut self, sink: &mut impl LogSink) -> DropCounts {
         let count = self.len();
-        if count == 0 {
-            return 0;
-        }
+        if count == 0 { return DropCounts::default(); }
         match sink.ship(Arc::clone(&self.entries), 0..count).await {
-            ShipOutcome::Accepted => {
+            outcome @ (ShipOutcome::Accepted | ShipOutcome::AcceptedWithDrops(_)) => {
+                let server = match outcome { ShipOutcome::AcceptedWithDrops(n) => n.min(count), _ => 0 };
                 self.discard_front(count);
                 self.rejections = 0;
                 self.isolate_after = LOG_SHIP_ISOLATION_THRESHOLD;
                 self.stalled = false;
-                0
+                DropCounts { rejected: 0, server }
             },
             ShipOutcome::Unavailable => {
                 self.stalled = true;
-                0
+                DropCounts::default()
             },
             ShipOutcome::Rejected => {
                 self.stalled = true;
                 self.rejections += 1;
                 if self.rejections < self.isolate_after {
-                    return 0;
+                    return DropCounts::default();
                 }
                 self.rejections = 0;
                 self.isolate(sink).await
@@ -2451,47 +2420,35 @@ impl LogBacklog {
         }
     }
 
-    /// Ships the batch one entry per request, to find the entries the
-    /// control plane cannot store. Returns how many were dropped.
-    ///
-    /// One unstorable entry (before the server-side NUL sanitiser shipped, a
-    /// binary body did exactly this) must not hold back every log line
-    /// behind it. An entry is only dropped when another one of the same pass
-    /// was stored: that is what shows the control plane is working and the
-    /// entry is the problem. A pass that gets nothing through means the
-    /// control plane is refusing everything (its database is down, say), so
-    /// the batch is kept and the next pass is put off for longer.
-    async fn isolate(&mut self, sink: &mut impl LogSink) -> usize {
+    /// Preserve the existing poison-entry rule: only discard refused
+    /// entries when at least one other entry was accepted in the same pass.
+    async fn isolate(&mut self, sink: &mut impl LogSink) -> DropCounts {
         let mut refused = 0;
+        let mut server = 0;
         let mut tried = 0;
         let mut interrupted = false;
         while tried < self.len() {
             let range = tried..tried + 1;
             match sink.ship(Arc::clone(&self.entries), range).await {
                 ShipOutcome::Accepted => {},
+                ShipOutcome::AcceptedWithDrops(n) => server += n.min(1),
                 ShipOutcome::Rejected => refused += 1,
-                // The link went away mid-pass: the rest waits.
-                ShipOutcome::Unavailable => {
-                    interrupted = true;
-                    break;
-                },
+                ShipOutcome::Unavailable => { interrupted = true; break; },
             }
             tried += 1;
         }
         if refused == tried {
             if !interrupted {
-                self.isolate_after = self
-                    .isolate_after
-                    .saturating_mul(2)
-                    .min(LOG_SHIP_ISOLATION_THRESHOLD_MAX);
+                self.isolate_after = self.isolate_after.saturating_mul(2).min(LOG_SHIP_ISOLATION_THRESHOLD_MAX);
             }
-            return 0;
+            return DropCounts::default();
         }
         self.discard_front(tried);
         self.isolate_after = LOG_SHIP_ISOLATION_THRESHOLD;
         self.stalled = self.len() > 0;
-        refused
+        DropCounts { rejected: refused, server }
     }
+
 }
 
 #[cfg(test)]
@@ -2527,7 +2484,7 @@ mod tests {
     impl LogSink for ScriptedSink {
         async fn ship(
             &mut self,
-            entries: Arc<Vec<proto::LogEntry>>,
+            entries: Arc<Vec<Arc<QueuedLog>>>,
             range: std::ops::Range<usize>,
         ) -> ShipOutcome {
             let ids: Vec<String> = entries[range]
@@ -2554,10 +2511,10 @@ mod tests {
     fn backlog_of(ids: &[&str]) -> LogBacklog {
         let mut backlog = LogBacklog::default();
         for id in ids {
-            backlog.push(proto::LogEntry {
+            backlog.push(QueuedLog::uncharged(LogEntry {
                 request_id: id.to_string(),
-                ..Default::default()
-            });
+                ..blank_log_entry()
+            }));
         }
         backlog
     }
@@ -2581,14 +2538,14 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..20 {
-            assert_eq!(backlog.flush(&mut sink).await, 0);
+            assert_eq!(backlog.flush(&mut sink).await.rejected, 0);
             assert!(backlog.stalled);
         }
         assert_eq!(ids(&backlog), ["a", "b", "c"]);
         // Always the whole batch: no entry was ever sent on its own.
         assert!(sink.requests.iter().all(|request| request.len() == 3));
 
-        assert_eq!(backlog.flush(&mut sink).await, 0);
+        assert_eq!(backlog.flush(&mut sink).await.rejected, 0);
         assert_eq!(sink.stored, ["a", "b", "c"]);
         assert_eq!(backlog.len(), 0);
         assert!(!backlog.stalled);
@@ -2604,10 +2561,10 @@ mod tests {
             ..Default::default()
         };
         for _ in 1..LOG_SHIP_ISOLATION_THRESHOLD {
-            assert_eq!(backlog.flush(&mut sink).await, 0);
+            assert_eq!(backlog.flush(&mut sink).await.rejected, 0);
             assert_eq!(backlog.len(), 3, "kept while the batch is retried");
         }
-        assert_eq!(backlog.flush(&mut sink).await, 1);
+        assert_eq!(backlog.flush(&mut sink).await.rejected, 1);
         assert_eq!(sink.stored, ["a", "c"]);
         assert_eq!(backlog.len(), 0);
         assert!(!backlog.stalled);
@@ -2626,7 +2583,7 @@ mod tests {
         let mut passes = Vec::new();
         for attempt in 1..=100 {
             let before = sink.requests.len();
-            assert_eq!(backlog.flush(&mut sink).await, 0);
+            assert_eq!(backlog.flush(&mut sink).await.rejected, 0);
             if sink.requests.len() - before > 1 {
                 passes.push(attempt);
             }
@@ -2639,7 +2596,7 @@ mod tests {
         // The control plane recovers: the batch goes through and the
         // threshold starts over.
         sink.script.clear();
-        assert_eq!(backlog.flush(&mut sink).await, 0);
+        assert_eq!(backlog.flush(&mut sink).await.rejected, 0);
         assert_eq!(sink.stored, ["a", "b"]);
         assert_eq!(backlog.isolate_after, LOG_SHIP_ISOLATION_THRESHOLD);
     }
@@ -2664,13 +2621,13 @@ mod tests {
             ..Default::default()
         };
         for _ in 1..LOG_SHIP_ISOLATION_THRESHOLD {
-            assert_eq!(backlog.flush(&mut sink).await, 0);
+            assert_eq!(backlog.flush(&mut sink).await.rejected, 0);
         }
-        assert_eq!(backlog.flush(&mut sink).await, 1);
+        assert_eq!(backlog.flush(&mut sink).await.rejected, 1);
         assert_eq!(ids(&backlog), ["c", "d"]);
         assert!(backlog.stalled);
 
-        assert_eq!(backlog.flush(&mut sink).await, 0);
+        assert_eq!(backlog.flush(&mut sink).await.rejected, 0);
         assert_eq!(sink.stored, ["a", "c", "d"]);
     }
 
@@ -2683,7 +2640,7 @@ mod tests {
         impl LogSink for Hanging {
             async fn ship(
                 &mut self,
-                _entries: Arc<Vec<proto::LogEntry>>,
+                _entries: Arc<Vec<Arc<QueuedLog>>>,
                 _range: std::ops::Range<usize>,
             ) -> ShipOutcome {
                 std::future::pending().await
@@ -2699,14 +2656,16 @@ mod tests {
         assert!(cancelled.is_err());
         assert_eq!(ids(&backlog), ["a", "b"]);
 
-        // The next session registers under another identity.
-        backlog.restamp("agent-2");
-        assert!(backlog
-            .entries
-            .iter()
-            .all(|entry| entry.agent_id == "agent-2"));
+        // The original timestamp is retained across sessions; the sink
+        // stamps the current authenticated identity on each wire copy.
+        let timestamp = backlog.entries[0].timestamp.clone();
+        let wire = ControlPlaneClient::convert_log_entry(
+            "agent-2", backlog.entries[0].entry.clone(), timestamp.clone(),
+        );
+        assert_eq!(wire.agent_id, "agent-2");
+        assert_eq!(wire.timestamp, Some(timestamp));
         let mut sink = ScriptedSink::default();
-        assert_eq!(backlog.flush(&mut sink).await, 0);
+        assert_eq!(backlog.flush(&mut sink).await.rejected, 0);
         assert_eq!(sink.stored, ["a", "b"]);
     }
 
@@ -2750,72 +2709,181 @@ mod tests {
     #[tokio::test]
     async fn queue_overflow_is_counted_for_the_heartbeat() {
         let client = test_client(100, 1000);
-        let capacity = client.log_sender.max_capacity();
-        for _ in 0..capacity + 3 {
-            client.send_log(blank_log_entry());
-        }
-        assert_eq!(client.metrics.logs_dropped_total(), 3);
-    }
-
-    fn log_entry_with_bodies(request: usize, response: usize) -> LogEntry {
-        LogEntry {
-            request_body: Some(vec![b'a'; request]),
-            request_body_size: request as u64,
-            response_body: Some(vec![b'b'; response]),
-            response_body_size: response as u64,
-            ..blank_log_entry()
-        }
-    }
-
-    /// With the queue's body budget spent, an entry is still queued — without
-    /// its bodies, flagged truncated — and the budget comes back as entries
-    /// leave the queue.
-    #[tokio::test]
-    async fn exhausted_body_budget_sheds_bodies_not_entries() {
-        let client = test_client(100, 1000);
-        // Room for exactly one 1000-byte entry.
-        let preloaded = LOG_BODY_BUDGET_BYTES - 1500;
-        assert!(client.queued_bodies.try_reserve(preloaded));
-
-        client.send_log(log_entry_with_bodies(600, 400));
-        client.send_log(log_entry_with_bodies(600, 400));
-        assert_eq!(0, client.metrics.logs_dropped_total());
-        assert_eq!(preloaded + 1000, client.queued_bodies.held());
-
-        let (first, second) = {
-            let mut state = client.log_state.lock().await;
-            (
-                state.receiver.try_recv().unwrap(),
-                state.receiver.try_recv().unwrap(),
-            )
-        };
-        let first = client.dequeue("agent", first);
-        assert_eq!(600, first.request_body.len());
-        assert_eq!(400, first.response_body.len());
-        assert!(!first.request_body_truncated);
-        assert!(!first.response_body_truncated);
-        assert_eq!(preloaded, client.queued_bodies.held());
-
-        let second = client.dequeue("agent", second);
-        assert!(second.request_body.is_empty());
-        assert!(second.response_body.is_empty());
-        assert!(second.request_body_truncated);
-        assert!(second.response_body_truncated);
-        assert_eq!(600, second.request_body_size);
-        assert_eq!(400, second.response_body_size);
-        assert_eq!(preloaded, client.queued_bodies.held());
-    }
-
-    /// An entry the full queue turned away gives its reservation back.
-    #[tokio::test]
-    async fn overflowing_entry_does_not_keep_its_body_reservation() {
-        let client = test_client(100, 1000);
-        let capacity = client.log_sender.max_capacity();
-        for _ in 0..capacity + 3 {
-            client.send_log(log_entry_with_bodies(6, 4));
+        for _ in 0..log_queue::INGRESS_CAPACITY + 3 {
+            client.send_security_log(blank_log_entry());
         }
         assert_eq!(3, client.metrics.logs_dropped_total());
-        assert_eq!(capacity * 10, client.queued_bodies.held());
+    }
+
+    #[tokio::test]
+    async fn security_has_ingress_reservation() {
+        let client = test_client(100, 1000);
+        for _ in 0..log_queue::INGRESS_CAPACITY {
+            client.send_log(blank_log_entry());
+        }
+        let before = client.metrics.logs_dropped_total();
+        client.send_security_log(blank_log_entry());
+        assert_eq!(before, client.metrics.logs_dropped_total());
+        assert_eq!(1, client.log_queue.health().security_entries);
+        assert!(client.log_queue.health().ingress_dropped > 0);
+    }
+
+    #[tokio::test]
+    async fn reservations_survive_consumer_and_batch_and_release_on_ack() {
+        let client = test_client(100, 1000);
+        client.send_log(blank_log_entry());
+        let before = client.log_queue.health();
+        let queue = Arc::clone(&client.log_queue);
+        let worker = tokio::spawn(async move { queue.consume().await; });
+        let mut batch = client.log_queue.lease().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                client.log_queue.fill(&mut batch, 1);
+                if batch.len() == 1 { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(before.memory_bytes, client.log_queue.health().memory_bytes);
+        let ts = batch.entries[0].timestamp.clone();
+        drop(batch);
+        let mut batch = client.log_queue.lease().unwrap();
+        assert_eq!(ts, batch.entries[0].timestamp);
+        let mut sink = ScriptedSink::default();
+        client.flush_backlog(&mut batch, &mut sink).await;
+        assert_eq!(0, client.log_queue.health().pending_entries);
+        assert!(client.log_queue.health().memory_bytes < before.memory_bytes);
+        client.log_queue.close_ingress();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn successful_short_ack_counts_server_discard_once() {
+        let mut backlog = backlog_of(&["a", "b"]);
+        let mut sink = ScriptedSink { script: [ShipOutcome::AcceptedWithDrops(1)].into(), ..Default::default() };
+        let drops = backlog.flush(&mut sink).await;
+        assert_eq!(DropCounts { rejected: 0, server: 1 }, drops);
+        assert_eq!(0, backlog.len());
+        assert_eq!(DropCounts::default(), backlog.flush(&mut sink).await);
+    }
+
+    #[test]
+    fn ack_count_is_terminal_only_on_success() {
+        let mut ack = proto::LogAck {
+            received_count: 1,
+            success: false,
+            error_message: String::new(),
+        };
+        assert_eq!(ShipOutcome::Unavailable, ack_outcome(&ack, 4));
+        ack.success = true;
+        assert_eq!(ShipOutcome::AcceptedWithDrops(3), ack_outcome(&ack, 4));
+        ack.received_count = 99;
+        assert_eq!(ShipOutcome::Accepted, ack_outcome(&ack, 4));
+    }
+
+    #[tokio::test]
+    async fn shared_budget_reserves_security_and_drops_newest() {
+        let metrics = Arc::new(MetricsCollector::new());
+        let queue = Arc::new(LogQueue::new(4, 8 * 1024 * 1024, 25, Arc::clone(&metrics)));
+        let worker_queue = Arc::clone(&queue);
+        let worker = tokio::spawn(async move { worker_queue.consume().await; });
+        for i in 0..4 {
+            queue.send(LogEntry { request_id: i.to_string(), ..blank_log_entry() }, LogClass::Access);
+        }
+        queue.send(LogEntry { request_id: "security".into(), ..blank_log_entry() }, LogClass::Security);
+        queue.send(blank_log_entry(), LogClass::Security);
+        let report = queue.health();
+        assert_eq!(4, report.pending_entries);
+        assert_eq!(3, report.access_entries);
+        assert_eq!(1, report.security_entries);
+        assert_eq!(1, report.access_budget_dropped);
+        assert_eq!(1, report.security_budget_dropped);
+        assert_eq!(2, metrics.logs_dropped_total());
+        queue.close_ingress();
+        worker.await.unwrap();
+        let mut batch = queue.lease().unwrap();
+        queue.fill(&mut batch, 10);
+        assert_eq!(ids(&batch), ["0", "1", "2", "security"]);
+        assert_eq!(report.memory_bytes, queue.health().memory_bytes);
+        queue.abandon();
+        drop(batch);
+        assert_eq!(6, metrics.logs_dropped_total());
+        assert_eq!(0, queue.pending_count());
+    }
+
+    #[test]
+    fn byte_pressure_sheds_access_body_and_rejects_oversized_metadata() {
+        let metrics = Arc::new(MetricsCollector::new());
+        let queue = LogQueue::new(8, 4 * 1024 * 1024, 25, Arc::clone(&metrics));
+        let body_size = 1024 * 1024;
+        queue.send(LogEntry {
+            request_body: Some(vec![0; body_size]),
+            request_body_size: body_size as u64,
+            ..blank_log_entry()
+        }, LogClass::Access);
+        let first = queue.test_pop().unwrap();
+        assert!(first.request_body.is_none());
+        assert!(first.request_body_truncated);
+        assert_eq!(body_size as u64, first.request_body_size);
+        assert_eq!(1, queue.health().bodies_shed);
+        let reserved = queue.health().memory_bytes;
+        // Even after moving out of the ingress channel, the entry is charged.
+        let transport_owner = Arc::clone(&first);
+        drop(first);
+        assert_eq!(reserved, queue.health().memory_bytes);
+        drop(transport_owner);
+        assert_eq!(0, queue.pending_count());
+        queue.send(LogEntry { path: "x".repeat(1024 * 1024), ..blank_log_entry() }, LogClass::Access);
+        assert_eq!(1, queue.health().access_budget_dropped);
+        assert_eq!(1, metrics.logs_dropped_total());
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_bounded_and_logs_do_not_double_count_requests() {
+        let metrics = Arc::new(MetricsCollector::new());
+        let queue = Arc::new(LogQueue::new(16, 8 * 1024 * 1024, 25, Arc::clone(&metrics)));
+        metrics.record_request(true);
+        queue.send(blank_log_entry(), LogClass::Access);
+        queue.send(blank_log_entry(), LogClass::Security);
+        assert_eq!(1, metrics.requests_total());
+        assert_eq!(1, metrics.blocked_requests_total());
+        let worker_queue = Arc::clone(&queue);
+        let worker = tokio::spawn(async move { worker_queue.consume().await; });
+        tokio::time::timeout(Duration::from_secs(1), queue.drain(Duration::from_millis(30))).await.unwrap();
+        queue.abandon();
+        worker.await.unwrap();
+        assert_eq!(0, queue.pending_count());
+        assert_eq!(2, queue.health().shutdown_dropped);
+        assert_eq!(2, metrics.logs_dropped_total());
+        assert_eq!(1, metrics.requests_total());
+    }
+
+    /// Run explicitly on the target host; synthetic producer-admission
+    /// latency and accounted memory, not an all-in-one RSS benchmark.
+    #[test]
+    #[ignore = "manual latency/memory benchmark"]
+    fn log_admission_benchmark() {
+        let metrics = Arc::new(MetricsCollector::new());
+        let queue = LogQueue::new(8192, 64 * 1024 * 1024, 25, metrics);
+        let mut samples = Vec::with_capacity(100_000);
+        for i in 0..100_000 {
+            let entry = LogEntry {
+                path: "/benchmark".into(),
+                request_body: Some(vec![0; 8192]),
+                request_body_size: 8192,
+                ..blank_log_entry()
+            };
+            let start = std::time::Instant::now();
+            queue.send(entry, if i % 10 == 0 { LogClass::Security } else { LogClass::Access });
+            samples.push(start.elapsed().as_nanos());
+            if i % 2 == 0 {
+                drop(queue.test_pop());
+            }
+        }
+        samples.sort_unstable();
+        eprintln!("log admission ns p50={} p99={} max={} accounted_bytes={} limit={}",
+            samples[50_000], samples[99_000], samples[99_999],
+            queue.health().memory_bytes, queue.health().max_memory_bytes);
+        assert!(queue.health().memory_bytes <= queue.health().max_memory_bytes);
     }
 
     fn blank_log_entry() -> LogEntry {
